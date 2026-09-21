@@ -58,6 +58,17 @@ struct UpdateViewModelTests {
         #expect(viewModel.text == "Restart to Complete Update")
     }
 
+    @Test func testForkInstallingText() {
+        let viewModel = UpdateViewModel()
+        viewModel.state = .installing(.init(forkVersion: "1.4.0", retryTerminatingApplication: {}))
+        #expect(viewModel.text == "Restart to Complete Update")
+    }
+
+    @Test func testForkInstallingReleaseNotes() {
+        let installing = UpdateState.Installing(forkVersion: "1.4.0", retryTerminatingApplication: {})
+        #expect(installing.releaseNotes?.url.absoluteString == "https://github.com/jason-rox/ghostty/releases/tag/v1.4.0")
+    }
+
     @Test func testNotFoundText() {
         let viewModel = UpdateViewModel()
         viewModel.state = .notFound(.init(acknowledgement: {}))

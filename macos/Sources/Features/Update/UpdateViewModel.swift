@@ -312,10 +312,30 @@ enum UpdateState: Equatable {
     }
 
     struct UpdateAvailable {
-        let appcastItem: SUAppcastItem
+        struct Item {
+            let displayVersionString: String
+            let contentLength: UInt64
+            let date: Date?
+        }
+        let appcastItem: Item
+        var fork = false
+
+        init(appcastItem: SUAppcastItem, reply: @escaping @Sendable (SPUUserUpdateChoice) -> Void) {
+            self.appcastItem = Item(appcastItem)
+            self.reply = reply
+        }
+
+        init(forkVersion: String, reply: @escaping @Sendable (SPUUserUpdateChoice) -> Void) {
+            appcastItem = Item(displayVersionString: forkVersion, contentLength: 0, date: nil)
+            self.reply = reply
+            fork = true
+        }
         let reply: @Sendable (SPUUserUpdateChoice) -> Void
 
         var releaseNotes: ReleaseNotes? {
+            if fork {
+                return .forkReleaseNotes(version: appcastItem.displayVersionString)
+            }
             let currentCommit = Bundle.main.infoDictionary?["GhosttyCommit"] as? String
             return ReleaseNotes(displayVersionString: appcastItem.displayVersionString, currentCommit: currentCommit)
         }
@@ -325,6 +345,10 @@ enum UpdateState: Equatable {
         case commit(URL)
         case compareTip(URL)
         case tagged(URL)
+
+        static func forkReleaseNotes(version: String) -> ReleaseNotes {
+            .tagged(URL(string: "https://github.com/\(ForkRelease.repository)/releases/tag/v\(version)")!)
+        }
 
         init?(displayVersionString: String, currentCommit: String?) {
             let version = displayVersionString
@@ -404,13 +428,35 @@ enum UpdateState: Equatable {
 
     struct Installing {
         /// Non-nil if this state is triggered by auto update
-        var appcastItem: SUAppcastItem?
+        var appcastItem: UpdateAvailable.Item?
+        var fork = false
         let retryTerminatingApplication: () -> Void
+
+        init(appcastItem: SUAppcastItem? = nil, retryTerminatingApplication: @escaping () -> Void) {
+            self.appcastItem = appcastItem.map { UpdateAvailable.Item($0) }
+            self.retryTerminatingApplication = retryTerminatingApplication
+        }
+
+        init(forkVersion: String, retryTerminatingApplication: @escaping () -> Void) {
+            appcastItem = UpdateAvailable.Item(displayVersionString: forkVersion, contentLength: 0, date: nil)
+            fork = true
+            self.retryTerminatingApplication = retryTerminatingApplication
+        }
 
         var releaseNotes: ReleaseNotes? {
             guard let appcastItem else { return nil }
+            if fork {
+                return .forkReleaseNotes(version: appcastItem.displayVersionString)
+            }
             let currentCommit = Bundle.main.infoDictionary?["GhosttyCommit"] as? String
             return ReleaseNotes(displayVersionString: appcastItem.displayVersionString, currentCommit: currentCommit)
         }
+    }
+}
+
+extension UpdateState.UpdateAvailable.Item {
+    init(_ item: SUAppcastItem) {
+        self.init(displayVersionString: item.displayVersionString,
+                  contentLength: item.contentLength, date: item.date)
     }
 }

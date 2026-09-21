@@ -102,6 +102,7 @@ struct UpdateStateTests {
         arguments: [
             (UpdateState.idle, true),
             (.installing(.init(appcastItem: .empty(), retryTerminatingApplication: {})), true),
+            (.installing(.init(forkVersion: "1.4.0", retryTerminatingApplication: {})), true),
             (.checking(.init(cancel: {})), false),
             (.installing(.init(retryTerminatingApplication: {})), false)
         ]
@@ -116,10 +117,23 @@ struct UpdateStateTests {
         arguments: [
             (UpdateState.idle, false),
             (.installing(.init(appcastItem: .empty(), retryTerminatingApplication: {})), false),
+            (.installing(.init(forkVersion: "1.4.0", retryTerminatingApplication: {})), false),
             (.installing(.init(retryTerminatingApplication: {})), true)
         ]
     )
     func testShouldTerminateWithoutWarning(_ state: UpdateState, expected: Bool) {
         #expect(state.shouldTerminateWithoutWarning == expected)
+    }
+
+    // MARK: - confirm Tests
+
+    @Test func testConfirmForkInstalling() {
+        var retryCalled = false
+        var state: UpdateState = .installing(.init(forkVersion: "1.4.0", retryTerminatingApplication: {
+            retryCalled = true
+        }))
+        state.confirm()
+        #expect(retryCalled)
+        #expect(state.shouldTerminateWithoutWarning == true)
     }
 }
