@@ -35,7 +35,17 @@ pub const Options = struct {
     pub const Attachment = struct {
         pixel_format: mtl.MTLPixelFormat,
         blending_enabled: bool = true,
+        blend: Blend = .premultiplied,
     };
+};
+
+/// How a blending attachment combines fragment output with the target.
+pub const Blend = enum {
+    /// Premultiplied alpha "over" blending.
+    premultiplied,
+    /// Mix the premultiplied fragment over the target color relative to
+    /// the target alpha, leaving the target alpha unchanged.
+    overlay,
 };
 
 /// MTLRenderPipelineState
@@ -123,14 +133,19 @@ pub fn init(comptime VertexAttributes: ?type, opts: Options) !Self {
         attachment.setProperty("pixelFormat", @backingInt(at.pixel_format));
 
         attachment.setProperty("blendingEnabled", at.blending_enabled);
-        // We always use premultiplied alpha blending for now.
+        // We always use premultiplied alpha blending, in one of the
+        // variants described by the `Blend` enum.
         if (at.blending_enabled) {
+            const factors: [4]mtl.MTLBlendFactor = switch (at.blend) {
+                .premultiplied => .{ .one, .one_minus_source_alpha, .one, .one_minus_source_alpha },
+                .overlay => .{ .dest_alpha, .one_minus_source_alpha, .zero, .one },
+            };
             attachment.setProperty("rgbBlendOperation", @backingInt(mtl.MTLBlendOperation.add));
             attachment.setProperty("alphaBlendOperation", @backingInt(mtl.MTLBlendOperation.add));
-            attachment.setProperty("sourceRGBBlendFactor", @backingInt(mtl.MTLBlendFactor.one));
-            attachment.setProperty("sourceAlphaBlendFactor", @backingInt(mtl.MTLBlendFactor.one));
-            attachment.setProperty("destinationRGBBlendFactor", @backingInt(mtl.MTLBlendFactor.one_minus_source_alpha));
-            attachment.setProperty("destinationAlphaBlendFactor", @backingInt(mtl.MTLBlendFactor.one_minus_source_alpha));
+            attachment.setProperty("sourceRGBBlendFactor", @backingInt(factors[0]));
+            attachment.setProperty("sourceAlphaBlendFactor", @backingInt(factors[2]));
+            attachment.setProperty("destinationRGBBlendFactor", @backingInt(factors[1]));
+            attachment.setProperty("destinationAlphaBlendFactor", @backingInt(factors[3]));
         }
     }
 
@@ -176,6 +191,7 @@ fn autoAttribute(T: type, attrs: objc.Object) void {
             [2]u32 => mtl.MTLVertexFormat.uint2,
             [4]u32 => mtl.MTLVertexFormat.uint4,
             u8 => mtl.MTLVertexFormat.uchar,
+            u16 => mtl.MTLVertexFormat.ushort,
             i8 => mtl.MTLVertexFormat.char,
             else => comptime unreachable,
         };

@@ -43,6 +43,14 @@ const pipeline_descs: []const struct { [:0]const u8, PipelineDescription } =
             .step_fn = .per_instance,
             .blending_enabled = true,
         } },
+        .{ "bg_media", .{
+            .vertex_attributes = BgImage,
+            .vertex_fn = "bg_image_vertex",
+            .fragment_fn = "bg_image_fragment",
+            .step_fn = .per_instance,
+            .blending_enabled = true,
+            .blend = .overlay,
+        } },
     };
 
 /// All the comptime-known info about a pipeline, so that
@@ -53,6 +61,7 @@ const PipelineDescription = struct {
     fragment_fn: []const u8,
     step_fn: mtl.MTLVertexStepFunction = .per_vertex,
     blending_enabled: bool,
+    blend: Pipeline.Blend = .premultiplied,
 
     fn initPipeline(
         self: PipelineDescription,
@@ -70,6 +79,7 @@ const PipelineDescription = struct {
             .attachments = &.{.{
                 .pixel_format = pixel_format,
                 .blending_enabled = self.blending_enabled,
+                .blend = self.blend,
             }},
         });
     }
@@ -304,12 +314,16 @@ pub const Image = extern struct {
 pub const BgImage = extern struct {
     opacity: f32 align(4),
     info: Info align(1),
+    viewport: [4]f32 align(16) = .{ 0, 0, 0, 0 },
 
-    pub const Info = packed struct(u8) {
+    pub const Info = packed struct(u16) {
         position: Position,
         fit: Fit,
         repeat: bool,
-        _padding: u1 = 0,
+        nv12: bool = false,
+        full_range: bool = false,
+        overlay: bool = false,
+        _padding: u6 = 0,
 
         pub const Position = enum(u4) {
             tl = 0,

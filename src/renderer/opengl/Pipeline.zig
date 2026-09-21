@@ -20,11 +20,23 @@ pub const Options = struct {
     /// Whether to enable blending.
     blending_enabled: bool = true,
 
+    /// How blending combines fragment output with the target.
+    blend: Blend = .premultiplied,
+
     pub const StepFunction = enum {
         constant,
         per_vertex,
         per_instance,
     };
+};
+
+/// How a blending attachment combines fragment output with the target.
+pub const Blend = enum {
+    /// Premultiplied alpha "over" blending.
+    premultiplied,
+    /// Mix the premultiplied fragment over the target color relative to
+    /// the target alpha, leaving the target alpha unchanged.
+    overlay,
 };
 
 program: gl.Program,
@@ -36,6 +48,8 @@ vao: gl.VertexArray,
 stride: usize,
 
 blending_enabled: bool,
+
+blend: Blend,
 
 pub fn init(comptime VertexAttributes: ?type, opts: Options) !Self {
     // Load and compile our shaders.
@@ -66,6 +80,7 @@ pub fn init(comptime VertexAttributes: ?type, opts: Options) !Self {
         .vao = vao,
         .stride = if (VertexAttributes) |VA| @sizeOf(VA) else 0,
         .blending_enabled = opts.blending_enabled,
+        .blend = opts.blend,
     };
 }
 

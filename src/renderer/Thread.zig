@@ -303,6 +303,9 @@ fn drainMailbox(self: *Thread) !void {
         switch (message) {
             .crash => @panic("crash request, crashing intentionally"),
 
+            .media_viewport => |v| {
+                if (@hasDecl(rendererpkg.Renderer, "setMediaViewport")) self.renderer.setMediaViewport(v);
+            },
             .visible => |v| visible: {
                 // If our state didn't change we do nothing.
                 if (self.flags.visible == v) break :visible;

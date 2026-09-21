@@ -1,3 +1,4 @@
+const media = @import("../media/main.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const global = @import("../global.zig");
@@ -211,6 +212,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// Background image, if we have one.
         bg_image: ?imagepkg.Image = null,
+        media_playback: media.Playback,
+        media_viewport: media.Viewport = .{},
+
         /// Set whenever the background image changes, signalling
         /// that the new background image needs to be uploaded to
         /// the GPU.
@@ -363,9 +367,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         ///
         /// This is used to implement double/triple buffering.
         const FrameState = struct {
+            media_texture: ?Texture = null,
+            media_chroma: ?Texture = null,
+            media_sequence: u64 = 0,
+            media_nv12: bool = false,
             uniforms: UniformBuffer,
             cells: CellTextBuffer,
             cells_bg: CellBgBuffer,
+            media_tint: MediaTintBuffer,
 
             grayscale: Texture,
             grayscale_modified: usize = 0,
@@ -384,11 +393,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             /// See property of same name on Renderer for explanation.
             bg_image_buffer_modified: usize = 0,
 
+            /// Buffer with the vertex data for the media overlay pass.
+            media_overlay_buffer: BgImageBuffer,
+
             /// Custom shader state, this is null if we have no custom shaders.
             custom_shader_state: ?CustomShaderState = null,
 
             const UniformBuffer = Buffer(shaderpkg.Uniforms);
             const CellBgBuffer = Buffer(shaderpkg.CellBg);
+            const MediaTintBuffer = Buffer(u32);
             const CellTextBuffer = Buffer(shaderpkg.CellText);
             const BgImageBuffer = Buffer(shaderpkg.BgImage);
 
@@ -409,6 +422,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 errdefer cells.deinit();
                 var cells_bg = try CellBgBuffer.init(api.bgBufferOptions(), 1);
                 errdefer cells_bg.deinit();
+                var media_tint = try MediaTintBuffer.init(api.bgBufferOptions(), 1);
+                errdefer media_tint.deinit();
 
                 // Create a GPU buffer for our background image info.
                 var bg_image_buffer = try BgImageBuffer.init(
@@ -416,6 +431,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     1,
                 );
                 errdefer bg_image_buffer.deinit();
+                var media_overlay_buffer = try BgImageBuffer.init(
+                    api.bgImageBufferOptions(),
+                    1,
+                );
+                errdefer media_overlay_buffer.deinit();
 
                 // Initialize our textures for our font atlas.
                 //
@@ -449,7 +469,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .uniforms = uniforms,
                     .cells = cells,
                     .cells_bg = cells_bg,
+                    .media_tint = media_tint,
                     .bg_image_buffer = bg_image_buffer,
+                    .media_overlay_buffer = media_overlay_buffer,
                     .grayscale = grayscale,
                     .color = color,
                     .target = target,
@@ -458,13 +480,17 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
 
             pub fn deinit(self: *FrameState) void {
+                if (self.media_texture) |texture| texture.deinit();
+                if (self.media_chroma) |texture| texture.deinit();
                 self.target.deinit();
                 self.uniforms.deinit();
                 self.cells.deinit();
                 self.cells_bg.deinit();
+                self.media_tint.deinit();
                 self.grayscale.deinit();
                 self.color.deinit();
                 self.bg_image_buffer.deinit();
+                self.media_overlay_buffer.deinit();
                 if (self.custom_shader_state) |*state| state.deinit();
             }
 
@@ -612,6 +638,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             padding_color: configpkg.WindowPaddingColor,
             custom_shaders: configpkg.RepeatablePath,
             bg_image: ?configpkg.Path,
+            media_settings: media.Settings,
             bg_image_opacity: f32,
             bg_image_position: configpkg.BackgroundImagePosition,
             bg_image_fit: configpkg.BackgroundImageFit,
@@ -687,6 +714,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                     .custom_shaders = custom_shaders,
                     .bg_image = bg_image,
+                    .media_settings = try media.Settings.fromConfig(alloc, config),
                     .bg_image_opacity = config.@"background-image-opacity",
                     .bg_image_position = config.@"background-image-position",
                     .bg_image_fit = config.@"background-image-fit",
@@ -742,6 +770,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             var result: Self = .{
                 .alloc = alloc,
+                .media_playback = .{ .manager = options.media },
                 .config = options.config,
                 .surface_mailbox = options.surface_mailbox,
                 .grid_metrics = font_critical.metrics,
@@ -834,6 +863,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             result.updateScreenSizeUniforms();
             result.updateBgImageBuffer();
             try result.prepBackgroundImage();
+            result.resetMedia();
 
             return result;
         }
@@ -842,6 +872,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // This only deinitializes and frees CPU-side state
             // and does not free GPU resources like the swap chain and
             // shaders. Those are freed with `releaseGpuResources`.
+            self.media_playback.deinit(@intFromPtr(self));
 
             if (self.overlay) |*overlay| overlay.deinit(self.alloc);
             self.terminal_state.deinit(self.alloc);
@@ -1162,6 +1193,18 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 break :kitty @max(next -| now_ms, draw_interval_ms);
             };
 
+            const media_delay: ?u64 = if (self.hasMedia())
+                @max(draw_interval_ms, 1000 / @max(1, self.config.media_settings.max_fps))
+            else
+                null;
+
+            // An update wake includes a draw, so it wins ties.
+            if (media_delay) |m| {
+                if (kitty_delay == null and shader_delay == null or m <= @min(kitty_delay orelse m, shader_delay orelse m)) {
+                    return .{ .delay_ms = m, .kind = .draw };
+                }
+            }
+
             // An update wake includes a draw, so it wins ties.
             if (kitty_delay) |k| {
                 if (shader_delay == null or k <= shader_delay.?) {
@@ -1172,6 +1215,25 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (shader_delay) |s| return .{ .delay_ms = s, .kind = .draw };
 
             return null;
+        }
+
+        /// True if this renderer is backed by shared media that needs continuous frames.
+        pub fn hasMedia(self: *const Self) bool {
+            return self.media_playback.needsContinuous();
+        }
+
+        pub fn setMediaViewport(self: *Self, viewport: media.Viewport) void {
+            self.draw_mutex.lockUncancelable(global.io());
+            defer self.draw_mutex.unlock(global.io());
+            self.media_viewport = viewport;
+            self.updateBgImageBuffer();
+        }
+
+        fn resetMedia(self: *Self) void {
+            self.media_playback.reset(@intFromPtr(self), self.config.media_settings) catch |err| {
+                log.warn("background media configuration failed: {s}", .{@errorName(err)});
+                self.notifyMediaError(err);
+            };
         }
 
         /// Returns true if the display link is running, meaning frames
@@ -1788,6 +1850,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.size.screen.width != surface_size.width or
                 self.size.screen.height != surface_size.height;
 
+            const media_changed = try self.refreshMedia();
+
             // Conditions under which we need to draw the frame, otherwise we
             // don't need to since the previous frame should be identical.
             //
@@ -1799,6 +1863,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.cells_rebuilt or
                 self.images_rebuilt or
                 self.animationWake() != null or
+                media_changed or
                 sync;
 
             if (!needs_redraw) {
@@ -1813,6 +1878,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Wait for a frame to be available.
             const frame = swap_chain.nextFrame();
             errdefer swap_chain.releaseFrame();
+            try self.uploadMedia(frame);
             // log.debug("drawing frame index={}", .{swap_chain.frame_index});
 
             // If we need to reinitialize our shaders, do so.
@@ -1850,6 +1916,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .height = surface_size.height,
                 };
                 self.updateScreenSizeUniforms();
+                if (self.media_playback.frame != null) self.updateBgImageBuffer();
             }
 
             // If this frame's target isn't the correct size, or the target
@@ -1879,11 +1946,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Setup our frame data
             try frame.uniforms.sync(&.{self.uniforms});
             try frame.cells_bg.sync(self.cells.bg_cells);
+            try frame.media_tint.sync(self.cells.media_tint);
             const fg_count = try frame.cells.syncFromArrayLists(self.cells.fg_rows);
 
             // If our background image buffer has changed, sync it.
             if (frame.bg_image_buffer_modified != self.bg_image_buffer_modified) {
                 try frame.bg_image_buffer.sync(&.{self.bg_image_buffer});
+                var overlay_info = self.bg_image_buffer;
+                overlay_info.info.overlay = true;
+                try frame.media_overlay_buffer.sync(&.{overlay_info});
 
                 frame.bg_image_buffer_modified = self.bg_image_buffer_modified;
             }
@@ -1931,15 +2002,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 //       CPU-side. In the future when we have utilities for
                 //       that we should remove this step and use clear_color.
 
-                if (self.bg_image) |img| switch (img) {
-                    .ready => |texture| pass.step(.{
+                const background_texture: ?Texture = frame.media_texture orelse if (self.bg_image) |img| switch (img) {
+                    .ready => |texture| texture,
+                    else => null,
+                } else null;
+                if (background_texture) |texture| {
+                    const chroma = if (frame.media_texture != null and frame.media_nv12)
+                        frame.media_chroma.?
+                    else
+                        texture;
+                    pass.step(.{
                         .pipeline = self.shaders.pipelines.bg_image,
                         .uniforms = frame.uniforms.buffer,
-                        .buffers = &.{frame.bg_image_buffer.buffer},
-                        .textures = &.{texture},
+                        .buffers = &.{ frame.bg_image_buffer.buffer, frame.media_tint.buffer },
+                        .textures = &.{ texture, chroma },
                         .draw = .{ .type = .triangle, .vertex_count = 3 },
-                    }),
-                    else => {},
+                    });
                 } else {
                     pass.step(.{
                         .pipeline = self.shaders.pipelines.bg_color,
@@ -1965,6 +2043,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .buffers = &.{ null, frame.cells_bg.buffer },
                     .draw = .{ .type = .triangle, .vertex_count = 3 },
                 });
+
+                if (frame.media_texture) |texture| {
+                    pass.step(.{
+                        .pipeline = self.shaders.pipelines.bg_media,
+                        .uniforms = frame.uniforms.buffer,
+                        .buffers = &.{ frame.media_overlay_buffer.buffer, frame.media_tint.buffer },
+                        .textures = &.{ texture, if (frame.media_nv12) frame.media_chroma.? else texture },
+                        .draw = .{ .type = .triangle, .vertex_count = 3 },
+                    });
+                }
 
                 // Kitty images between cell backgrounds and text.
                 self.images.draw(
@@ -2157,6 +2245,89 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
         }
 
+        fn notifyMediaError(self: *Self, err: anyerror) void {
+            // Notifications carry only fixed diagnostic text, never tool output,
+            // signed stream URLs, API responses, or credentials.
+            var title: [63:0]u8 = @splat(0);
+            var body: [255:0]u8 = @splat(0);
+            const name = "Background Media";
+            const message = media.errorMessage(err);
+            @memcpy(title[0..name.len], name);
+            @memcpy(body[0..@min(body.len, message.len)], message[0..@min(body.len, message.len)]);
+            _ = self.surface_mailbox.push(.{ .desktop_notification = .{ .title = title, .body = body } }, .{ .instant = {} });
+        }
+
+        fn refreshMedia(self: *Self) !bool {
+            if (self.media_playback.current == null) return false;
+            const viewport = self.media_viewport.scaled(@floatFromInt(self.size.screen.width), @floatFromInt(self.size.screen.height));
+            const had_frame = self.media_playback.frame != null;
+            const refresh = self.media_playback.refresh(@intFromPtr(self), viewport, self.config.media_settings.fit);
+            for ([2]?anyerror{ refresh.current_error, refresh.pending_error }) |value| {
+                if (value) |err| {
+                    log.warn("background media: {s}", .{@errorName(err)});
+                    self.notifyMediaError(err);
+                }
+            }
+            if (!refresh.redraw) return false;
+            if (!had_frame) self.markDirty();
+            self.updateBgImageBuffer();
+            return true;
+        }
+
+        /// Each swap-chain frame owns its upload texture. nextFrame waits for
+        /// GPU completion before we overwrite it, bounding uploads and memory.
+        fn uploadMedia(self: *Self, frame: *FrameState) !void {
+            const source = self.media_playback.frame orelse {
+                if (frame.media_texture) |texture| texture.deinit();
+                if (frame.media_chroma) |texture| texture.deinit();
+                frame.media_texture = null;
+                frame.media_chroma = null;
+                frame.media_sequence = 0;
+                return;
+            };
+            const nv12 = source.nv12;
+            const chroma_width = source.width / 2;
+            const chroma_height = source.height / 2;
+            const recreate = if (frame.media_texture) |texture|
+                texture.width != source.width or texture.height != source.height or frame.media_nv12 != nv12
+            else
+                true;
+            if (recreate) {
+                if (frame.media_texture) |texture| texture.deinit();
+                if (frame.media_chroma) |texture| texture.deinit();
+                frame.media_texture = null;
+                frame.media_chroma = null;
+                frame.media_sequence = 0;
+            }
+            if (frame.media_texture == null) {
+                frame.media_texture = try Texture.init(
+                    self.api.imageTextureOptions(if (nv12) .gray else .rgba, !nv12),
+                    source.width,
+                    source.height,
+                    null,
+                );
+                if (nv12) frame.media_chroma = try Texture.init(
+                    self.api.imageTextureOptions(.rg, false),
+                    chroma_width,
+                    chroma_height,
+                    null,
+                );
+                frame.media_nv12 = nv12;
+            }
+            // Players can restart with the same sequence; config changes reset
+            // per-frame sequence numbers below.
+            if (frame.media_sequence != source.sequence) {
+                const luma_len = @as(usize, source.width) * source.height;
+                if (nv12) {
+                    try frame.media_texture.?.replaceRegion(0, 0, source.width, source.height, source.data[0..luma_len]);
+                    try frame.media_chroma.?.replaceRegion(0, 0, chroma_width, chroma_height, source.data[luma_len..]);
+                } else {
+                    try frame.media_texture.?.replaceRegion(0, 0, source.width, source.height, source.data);
+                }
+                frame.media_sequence = source.sequence;
+            }
+        }
+
         fn uploadBackgroundImage(self: *Self) !void {
             // Make sure our bg image is uploaded if it needs to be.
             if (self.bg_image) |*bg| {
@@ -2220,6 +2391,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             self.config.deinit();
             self.config = config.*;
+            self.resetMedia();
+            self.updateBgImageBuffer();
 
             // If our background image path changed, prepare the new bg image.
             if (bg_image_changed) try self.prepBackgroundImage();
@@ -2335,6 +2508,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .repeat = self.config.bg_image_repeat,
                 },
             };
+            if (self.media_playback.frame) |frame| {
+                self.bg_image_buffer.opacity = std.math.clamp(self.config.media_settings.opacity, 0, 1);
+                self.bg_image_buffer.info.position = .mc;
+                self.bg_image_buffer.info.fit = if (self.config.media_settings.fit == .cover) .cover else .contain;
+                self.bg_image_buffer.info.repeat = false;
+                self.bg_image_buffer.info.nv12 = frame.nv12;
+                self.bg_image_buffer.info.full_range = frame.full_range;
+                const viewport = self.media_viewport.scaled(@floatFromInt(self.size.screen.width), @floatFromInt(self.size.screen.height));
+                self.bg_image_buffer.viewport = .{ viewport.x, viewport.y, viewport.width, viewport.height };
+            }
             // Signal that the buffer was modified.
             self.bg_image_buffer_modified +%= 1;
         }
@@ -3230,6 +3413,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     self.cells.bgCell(y, x).* = .{
                         rgb.r, rgb.g, rgb.b, bg_alpha,
                     };
+                    self.cells.mediaTint(y, x).* = @intFromBool(self.media_playback.frame != null and bg_style != null and selected == .false and !style.flags.inverse);
                 }
 
                 // If the invisible flag is set on this cell then we

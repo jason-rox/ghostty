@@ -30,6 +30,7 @@ pub const Primitive = @import("primitives.zig").Primitive;
 const draw = @import("draw.zig");
 
 pub const blendFunc = draw.blendFunc;
+pub const blendFuncSeparate = draw.blendFuncSeparate;
 pub const clear = draw.clear;
 pub const clearColor = draw.clearColor;
 pub const drawArrays = draw.drawArrays;

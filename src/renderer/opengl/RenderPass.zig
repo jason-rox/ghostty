@@ -123,7 +123,18 @@ pub fn step(self: *Self, s: Step) void {
 
     if (s.pipeline.blending_enabled) {
         gl.enable(gl.c.GL_BLEND) catch return;
-        gl.blendFunc(gl.c.GL_ONE, gl.c.GL_ONE_MINUS_SRC_ALPHA) catch return;
+        switch (s.pipeline.blend) {
+            .premultiplied => gl.blendFunc(
+                gl.c.GL_ONE,
+                gl.c.GL_ONE_MINUS_SRC_ALPHA,
+            ) catch return,
+            .overlay => gl.blendFuncSeparate(
+                gl.c.GL_DST_ALPHA,
+                gl.c.GL_ONE_MINUS_SRC_ALPHA,
+                gl.c.GL_ZERO,
+                gl.c.GL_ONE,
+            ) catch return,
+        }
     } else {
         gl.disable(gl.c.GL_BLEND) catch return;
     }

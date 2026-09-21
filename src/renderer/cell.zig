@@ -50,6 +50,15 @@ pub const Contents = struct {
     /// of directly indexing in order to avoid integer size bugs.
     bg_cells: []shaderpkg.CellBg = &.{},
 
+    /// Flat array containing per-cell flags for whether background media
+    /// is mixed over that cell's background (1) or not (0).
+    ///
+    /// Indexed as `media_tint[row * size.columns + col]`.
+    ///
+    /// Prefer accessing with `Contents.mediaTint(row, col).*` instead
+    /// of directly indexing in order to avoid integer size bugs.
+    media_tint: []u32 = &.{},
+
     /// The lists which hold all of the foreground cells. When sized with
     /// Contents.resize the individual ArrayLists are given enough room that
     /// they can hold a single row with #cols glyphs, underlines, and
@@ -75,6 +84,7 @@ pub const Contents = struct {
 
     pub fn deinit(self: *Contents, alloc: Allocator) void {
         alloc.free(self.bg_cells);
+        alloc.free(self.media_tint);
         for (self.fg_rows) |*row| row.deinit(alloc);
         alloc.free(self.fg_rows);
     }
@@ -111,6 +121,12 @@ pub const Contents = struct {
             row.* = try .initCapacity(alloc, fg_row_capacity);
         }
 
+        const media_tint = try alloc.alloc(
+            u32,
+            row_count * @as(usize, size.columns),
+        );
+        errdefer alloc.free(media_tint);
+
         const bg_cells = try alloc.realloc(
             self.bg_cells,
             row_count * @as(usize, size.columns),
@@ -120,8 +136,10 @@ pub const Contents = struct {
         errdefer comptime unreachable;
         for (self.fg_rows) |*row| row.deinit(alloc);
         alloc.free(self.fg_rows);
+        alloc.free(self.media_tint);
         self.size = size;
         self.bg_cells = bg_cells;
+        self.media_tint = media_tint;
         self.fg_rows = fg_rows;
         self.reset();
     }
@@ -129,6 +147,7 @@ pub const Contents = struct {
     /// Reset the cell contents to an empty state without resizing.
     pub fn reset(self: *Contents) void {
         @memset(self.bg_cells, .{ 0, 0, 0, 0 });
+        @memset(self.media_tint, 0);
         for (self.fg_rows) |*row| row.clearRetainingCapacity();
     }
 
@@ -175,6 +194,16 @@ pub const Contents = struct {
         return &self.bg_cells[row * self.size.columns + col];
     }
 
+    /// Access a media tint flag. Prefer this function over direct indexing
+    /// of `media_tint` in order to avoid integer size bugs causing overflows.
+    pub inline fn mediaTint(
+        self: *Contents,
+        row: usize,
+        col: usize,
+    ) *u32 {
+        return &self.media_tint[row * self.size.columns + col];
+    }
+
     /// Add a cell to the appropriate list. Adding the same cell twice will
     /// result in duplication in the vertex buffer. The caller should clear
     /// the corresponding row with Contents.clear to remove old cells first.
@@ -207,6 +236,7 @@ pub const Contents = struct {
         assert(y < self.size.rows);
 
         @memset(self.bg_cells[@as(usize, y) * self.size.columns ..][0..self.size.columns], .{ 0, 0, 0, 0 });
+        @memset(self.media_tint[@as(usize, y) * self.size.columns ..][0..self.size.columns], 0);
 
         // We have a special list containing the cursor cell at the start
         // of our fg row collection, so we need to add 1 to the y to get
@@ -479,6 +509,26 @@ test "Contents clear retains other content" {
     try testing.expectEqual(bg_cell_2, c.bgCell(2, 4).*);
     // Fg row index is +1 because of cursor list at start
     try testing.expectEqual(fg_cell_2, c.fg_rows[3].items[0]);
+}
+
+test "Contents media_tint resized and cleared" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const rows = 10;
+    const cols = 10;
+
+    var c: Contents = .{};
+    try c.resize(alloc, .{ .rows = rows, .columns = cols });
+    defer c.deinit(alloc);
+
+    try testing.expectEqual(c.bg_cells.len, c.media_tint.len);
+
+    c.mediaTint(2, 4).* = 1;
+    try testing.expectEqual(1, c.mediaTint(2, 4).*);
+
+    c.clear(2);
+    try testing.expectEqual(0, c.mediaTint(2, 4).*);
 }
 
 test "Contents clear last added content" {

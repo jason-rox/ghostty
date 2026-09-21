@@ -368,6 +368,8 @@ pub inline fn samplerOptions(self: OpenGL) Sampler.Options {
 pub const ImageTextureFormat = enum {
     /// 1 byte per pixel grayscale.
     gray,
+    /// 2 bytes per pixel interleaved chroma.
+    rg,
     /// 4 bytes per pixel RGBA.
     rgba,
     /// 4 bytes per pixel BGRA.
@@ -376,6 +378,7 @@ pub const ImageTextureFormat = enum {
     fn toPixelFormat(self: ImageTextureFormat) gl.Texture.Format {
         return switch (self) {
             .gray => .red,
+            .rg => .rg,
             .rgba => .rgba,
             .bgra => .bgra,
         };
@@ -391,7 +394,7 @@ pub inline fn imageTextureOptions(
     _ = self;
     return .{
         .format = format.toPixelFormat(),
-        .internal_format = if (srgb) .srgba else .rgba,
+        .internal_format = if (format == .gray) .r8 else if (format == .rg) .rg8 else if (srgb) .srgba else .rgba,
         .target = .@"2d",
         // TODO: Generate mipmaps for image textures and use
         //       linear_mipmap_linear filtering so that they

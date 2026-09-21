@@ -75,6 +75,16 @@ pub fn blendFunc(sfactor: c.GLenum, dfactor: c.GLenum) !void {
     try errors.getError();
 }
 
+pub fn blendFuncSeparate(
+    srcRGB: c.GLenum,
+    dstRGB: c.GLenum,
+    srcAlpha: c.GLenum,
+    dstAlpha: c.GLenum,
+) !void {
+    glad.context.BlendFuncSeparate.?(srcRGB, dstRGB, srcAlpha, dstAlpha);
+    try errors.getError();
+}
+
 pub fn viewport(x: c.GLint, y: c.GLint, width: c.GLsizei, height: c.GLsizei) !void {
     glad.context.Viewport.?(x, y, width, height);
     try errors.getError();

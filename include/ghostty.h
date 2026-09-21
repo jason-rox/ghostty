@@ -1016,6 +1016,7 @@ typedef enum {
   GHOSTTY_ACTION_COPY_TITLE_TO_CLIPBOARD,
   GHOSTTY_ACTION_MOVE_TAB_TO_NEW_WINDOW,
   GHOSTTY_ACTION_RESIZE_WINDOW,
+  GHOSTTY_ACTION_HOLODEX_KEY,
 } ghostty_action_tag_e;
 
 typedef union {
@@ -1060,6 +1061,7 @@ typedef union {
   ghostty_action_search_selected_s search_selected;
   ghostty_action_readonly_e readonly;
   ghostty_action_open_config_e open_config;
+  struct { bool remove; } holodex_key;
 } ghostty_action_u;
 
 typedef struct {
@@ -1191,6 +1193,10 @@ GHOSTTY_API void ghostty_surface_set_focus(ghostty_surface_t, bool);
 GHOSTTY_API void ghostty_surface_set_occlusion(ghostty_surface_t, bool);
 GHOSTTY_API void ghostty_surface_set_size(ghostty_surface_t, uint32_t, uint32_t);
 GHOSTTY_API ghostty_surface_size_s ghostty_surface_size(ghostty_surface_t);
+// Window-relative terminal content viewport and the surface size it was measured at, in physical pixels.
+GHOSTTY_API void ghostty_surface_set_media_viewport(ghostty_surface_t, float, float, float, float, float, float);
+// The native credential store result. NULL means no stored key; errors never fall back.
+GHOSTTY_API void ghostty_app_set_holodex_key(ghostty_app_t, const char*, bool);
 GHOSTTY_API uint64_t ghostty_surface_foreground_pid(ghostty_surface_t);
 GHOSTTY_API ghostty_string_s ghostty_surface_tty_name(ghostty_surface_t);
 GHOSTTY_API void ghostty_surface_set_color_scheme(ghostty_surface_t,
