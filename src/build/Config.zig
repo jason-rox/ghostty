@@ -20,6 +20,7 @@ const GitVersion = @import("GitVersion.zig");
 optimize: std.lang.Optimize,
 target: std.Build.ResolvedTarget,
 xcframework_target: XCFrameworkTarget = .universal,
+macos_cpu: ?*const std.Target.Cpu.Model = null,
 wasm_target: WasmTarget,
 
 /// Comptime interfaces
@@ -190,6 +191,18 @@ pub fn init(b: *std.Build, appVersion: []const u8, libVersion: []const u8) !Conf
         "xcframework-target",
         "The target for the xcframework.",
     ) orelse .universal;
+
+    config.macos_cpu = if (b.option(
+        []const u8,
+        "macos-cpu",
+        "Zig CPU model for the native macOS xcframework (e.g. apple_m5).",
+    )) |cpu_name|
+        std.Target.Cpu.Arch.aarch64.parseCpuModel(cpu_name) orelse {
+            std.log.err("unknown aarch64 CPU model for -Dmacos-cpu: {s}", .{cpu_name});
+            return error.UnknownCpuModel;
+        }
+    else
+        null;
 
     //---------------------------------------------------------------
     // Comptime Interfaces

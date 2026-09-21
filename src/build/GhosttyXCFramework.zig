@@ -19,9 +19,22 @@ pub fn init(
     const macos_universal = try GhosttyLib.initMacOSUniversal(b, deps);
 
     // Native macOS build
+    const generic_native = Config.genericMacOSTarget(b, null);
+    const native_target = if (deps.config.macos_cpu) |cpu_model|
+        if (generic_native.result.cpu.arch == .aarch64)
+            b.resolveTargetQuery(.{
+                .cpu_arch = .aarch64,
+                .os_tag = .macos,
+                .os_version_min = Config.osVersionMin(.macos),
+                .cpu_model = .{ .explicit = cpu_model },
+            })
+        else
+            generic_native
+    else
+        generic_native;
     const macos_native = try GhosttyLib.initStatic(b, &try deps.retarget(
         b,
-        Config.genericMacOSTarget(b, null),
+        native_target,
     ));
 
     // Generate a headers directory with only ghostty.h and the module
