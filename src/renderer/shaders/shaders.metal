@@ -239,7 +239,8 @@ fragment float4 bg_color_fragment(
 
 struct BgImageVertexIn {
   float opacity [[attribute(0)]];
-  uint8_t info [[attribute(1)]];
+  uint16_t info [[attribute(1)]];
+  float4 viewport [[attribute(2)]];
 };
 
 enum BgImagePosition : uint8_t {
@@ -279,6 +280,8 @@ struct BgImageVertexOut {
   float2 scale [[flat]];
   float opacity [[flat]];
   bool repeat [[flat]];
+  bool nv12 [[flat]];
+  bool full_range [[flat]];
 };
 
 vertex BgImageVertexOut bg_image_vertex(
@@ -313,8 +316,10 @@ vertex BgImageVertexOut bg_image_vertex(
 
   out.repeat = (in.info & BG_IMAGE_REPEAT) == BG_IMAGE_REPEAT;
 
-  float2 screen_size = uniforms.screen_size;
+  float2 screen_size = in.viewport.z > 0 ? in.viewport.zw : uniforms.screen_size;
   float2 tex_size = float2(image.get_width(), image.get_height());
+  out.nv12 = (in.info & 128u) != 0;
+  out.full_range = (in.info & 256u) != 0;
 
   float2 dest_size = tex_size;
   switch (in.info & BG_IMAGE_FIT) {
@@ -381,7 +386,7 @@ vertex BgImageVertexOut bg_image_vertex(
     } break;
   }
 
-  out.offset = dest_offset;
+  out.offset = dest_offset - in.viewport.xy;
   out.scale = tex_size / dest_size;
 
   // We load a fully opaque version of the bg color and combine it with
@@ -399,6 +404,7 @@ vertex BgImageVertexOut bg_image_vertex(
 fragment float4 bg_image_fragment(
   BgImageVertexOut in [[stage_in]],
   texture2d<float> image [[texture(0)]],
+  texture2d<float> chroma_image [[texture(1)]],
   constant Uniforms& uniforms [[buffer(1)]]
 ) {
   constexpr sampler textureSampler(
@@ -420,9 +426,30 @@ fragment float4 bg_image_fragment(
     tex_coord = fmod(fmod(tex_coord, tex_size) + tex_size, tex_size);
   }
 
-  float4 rgba = image.sample(textureSampler, tex_coord);
+  float4 rgba;
+  if (in.nv12) {
+    float2 extent(image.get_width(), image.get_height());
+    if (any(tex_coord < 0) || any(tex_coord >= extent)) {
+      rgba = float4(0);
+    } else {
+      float y = image.sample(textureSampler, clamp(tex_coord, float2(0.5), extent - 0.5)).r;
+      float2 uv = chroma_image.sample(textureSampler, clamp(tex_coord * 0.5, float2(0.5), extent * 0.5 - 0.5)).rg;
+      if (in.full_range) {
+        uv -= float2(128.0 / 255.0);
+      } else {
+        y = (y - 16.0 / 255.0) * (255.0 / 219.0);
+        uv = (uv - float2(128.0 / 255.0)) * (255.0 / 224.0);
+      }
+      float u = uv.x;
+      float v = uv.y;
+      rgba = float4(clamp(float3(y + 1.5748 * v, y - 0.187324 * u - 0.468124 * v, y + 1.8556 * u), 0.0, 1.0), 1);
+      if (uniforms.use_linear_blending) rgba = linearize(rgba);
+    }
+  } else {
+    rgba = image.sample(textureSampler, tex_coord);
+  }
 
-  if (!uniforms.use_linear_blending) {
+  if (!in.nv12 && !uniforms.use_linear_blending) {
     rgba = unlinearize(rgba);
   }
 

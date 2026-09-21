@@ -76,6 +76,8 @@ pub const Parameter = enum(c_uint) {
 
 /// Internal format enum for texture images.
 pub const InternalFormat = enum(c_int) {
+    r8 = c.GL_R8,
+    rg8 = c.GL_RG8,
     red = c.GL_RED,
     rgb = c.GL_RGB8,
     rgba = c.GL_RGBA8,
@@ -93,6 +95,7 @@ pub const InternalFormat = enum(c_int) {
 /// Format for texture images
 pub const Format = enum(c_uint) {
     red = c.GL_RED,
+    rg = c.GL_RG,
     rgb = c.GL_RGB,
     rgba = c.GL_RGBA,
     bgra = c.GL_BGRA,

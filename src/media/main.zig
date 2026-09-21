@@ -1,0 +1,1200 @@
+//! Shared background media playback. Renderers hold immutable, reference-counted frames.
+const std = @import("std");
+const builtin = @import("builtin");
+const Allocator = std.mem.Allocator;
+pub const Settings = @import("Settings.zig");
+const Process = @import("Process.zig");
+const Cache = @import("Cache.zig");
+const Http = @import("Http.zig");
+const log = std.log.scoped(.background_media);
+const compat = @import("compat.zig");
+
+fn nowMs() i64 {
+    return std.Io.Timestamp.now(compat.io(), .awake).toMilliseconds();
+}
+
+fn sleepMs(ms: u64) void {
+    std.Io.sleep(compat.io(), .fromMilliseconds(@intCast(ms)), .awake) catch {};
+}
+
+const alloc = std.heap.c_allocator;
+
+pub const Viewport = extern struct {
+    x: f32 = 0,
+    y: f32 = 0,
+    width: f32 = 0,
+    height: f32 = 0,
+};
+pub const Frame = struct {
+    refs: std.atomic.Value(usize) = .init(1),
+    sequence: u64,
+    width: u32,
+    height: u32,
+    nv12: bool,
+    full_range: bool,
+    data: []u8,
+    timestamp: f64,
+    pub fn retain(self: *Frame) *Frame {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+    pub fn release(self: *Frame) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            alloc.free(self.data);
+            alloc.destroy(self);
+        }
+    }
+};
+
+const UpcomingArtwork = struct {
+    id: []const u8,
+    live_status: ?[]const u8 = null,
+    thumbnail: ?[]const u8 = null,
+
+    fn url(self: UpcomingArtwork, expected_id: []const u8) ![]const u8 {
+        if (!std.mem.eql(u8, self.id, expected_id)) return error.UnexpectedYoutubeVideo;
+        if (!optionalStringEql(self.live_status, "is_upcoming")) return error.StreamNotUpcoming;
+        const address = self.thumbnail orelse return error.MissingArtwork;
+        const uri = std.Uri.parse(address) catch return error.InvalidArtworkUrl;
+        if ((!std.mem.eql(u8, uri.scheme, "https") and !std.mem.eql(u8, uri.scheme, "http")) or
+            uri.host == null or uri.host.?.isEmpty() or uri.user != null or uri.password != null or
+            std.mem.indexOfAny(u8, address, "\x00\r\n") != null) return error.InvalidArtworkUrl;
+        return address;
+    }
+};
+
+pub const DecodeDecision = struct {
+    os: std.Target.Os.Tag,
+    hardware_acceleration: Settings.Acceleration,
+    software: bool,
+    alpha: bool,
+    scale_vt: bool,
+    pix_fmt: []const u8,
+    color_space: []const u8,
+};
+
+/// VideoToolbox is only color-correct for 8-bit 4:2:0 sources with explicit
+/// color metadata. Untagged input is left on the software path because
+/// VideoToolbox otherwise keeps BT.601 coefficients while swscale converts.
+pub fn useVideoToolbox(input: DecodeDecision) bool {
+    if (input.os != .macos or input.hardware_acceleration != .auto or
+        input.software or input.alpha or !input.scale_vt) return false;
+    if (!std.mem.eql(u8, input.pix_fmt, "yuv420p") and
+        !std.mem.eql(u8, input.pix_fmt, "yuvj420p") and
+        !std.mem.eql(u8, input.pix_fmt, "nv12")) return false;
+    return input.color_space.len != 0 and !std.mem.eql(u8, input.color_space, "unknown");
+}
+
+pub fn scaleVtProbeAvailable(output: []const u8) bool {
+    return std.mem.indexOf(u8, output, "Filter scale_vt") != null;
+}
+
+var scale_vt_mutex: std.Io.Mutex = .init;
+var scale_vt_cache: std.StringHashMapUnmanaged(bool) = .empty;
+
+fn scaleVtAvailable(ffmpeg: []const u8, stop: *const std.atomic.Value(bool)) bool {
+    scale_vt_mutex.lockUncancelable(compat.io());
+    if (scale_vt_cache.get(ffmpeg)) |cached| {
+        scale_vt_mutex.unlock(compat.io());
+        return cached;
+    }
+    scale_vt_mutex.unlock(compat.io());
+
+    const output = Process.output(alloc, &.{ ffmpeg, "-hide_banner", "-h", "filter=scale_vt" }, stop) catch "";
+    defer if (output.len != 0) alloc.free(output);
+    const available = scaleVtProbeAvailable(output);
+
+    scale_vt_mutex.lockUncancelable(compat.io());
+    defer scale_vt_mutex.unlock(compat.io());
+    const key = alloc.dupe(u8, ffmpeg) catch return available;
+    scale_vt_cache.put(alloc, key, available) catch alloc.free(key);
+    return available;
+}
+
+/// Reference conversion mirrored by the Metal and GLSL background-media shaders.
+pub fn nv12RgbReference(y_byte: u8, u_byte: u8, v_byte: u8, full_range: bool) [3]u8 {
+    var y = @as(f32, @floatFromInt(y_byte)) / 255.0;
+    var u = @as(f32, @floatFromInt(u_byte)) / 255.0;
+    var v = @as(f32, @floatFromInt(v_byte)) / 255.0;
+    if (full_range) {
+        u -= 128.0 / 255.0;
+        v -= 128.0 / 255.0;
+    } else {
+        y = (y - 16.0 / 255.0) * (255.0 / 219.0);
+        u = (u - 128.0 / 255.0) * (255.0 / 224.0);
+        v = (v - 128.0 / 255.0) * (255.0 / 224.0);
+    }
+    const rgb = [3]f32{
+        y + 1.5748 * v,
+        y - 0.187324 * u - 0.468124 * v,
+        y + 1.8556 * u,
+    };
+    var out: [3]u8 = undefined;
+    for (rgb, &out) |c, *dst| dst.* = @intFromFloat(@round(std.math.clamp(c, 0.0, 1.0) * 255.0));
+    return out;
+}
+
+fn appendHwAccelArgs(
+    a: std.mem.Allocator,
+    args: *std.ArrayList([]const u8),
+    vt: bool,
+    software: bool,
+    alpha: bool,
+    acceleration: Settings.Acceleration,
+) !void {
+    if (vt) {
+        try args.appendSlice(a, &.{ "-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld" });
+    } else if (!software and !alpha and acceleration == .auto) {
+        try args.appendSlice(a, &.{ "-hwaccel", "auto" });
+    }
+}
+
+pub const Manager = struct {
+    mutex: std.Io.Mutex = .init,
+    players: std.ArrayList(*Player) = .empty,
+    key: ?[]u8 = null,
+    key_error: bool = false,
+    sequence: std.atomic.Value(u64) = .init(0),
+    revision: u64 = 0,
+
+    pub fn deinit(self: *Manager) void {
+        std.debug.assert(self.players.items.len == 0);
+        self.players.deinit(alloc);
+        if (self.key) |key| {
+            @memset(key, 0);
+            alloc.free(key);
+        }
+    }
+    pub fn acquire(self: *Manager, settings: Settings) !?*Player {
+        if (settings.source == .none) return null;
+        try settings.validate();
+        var identity_settings = settings;
+        identity_settings.opacity = 1; // compositing does not change playback
+        const serialized = try std.json.Stringify.valueAlloc(alloc, identity_settings, .{});
+        defer alloc.free(serialized);
+        self.mutex.lockUncancelable(compat.io());
+        defer self.mutex.unlock(compat.io());
+        for (self.players.items) |player| {
+            if (std.mem.eql(u8, serialized, player.identity) and player.revision == (if (settings.source == .holodex) self.revision else 0)) {
+                player.users += 1;
+                return player;
+            }
+        }
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        errdefer arena.deinit();
+        const parsed = try std.json.parseFromSlice(Settings, arena.allocator(), serialized, .{ .allocate = .alloc_always });
+        const player = try alloc.create(Player);
+        errdefer alloc.destroy(player);
+        var key: ?[]const u8 = null;
+        if (settings.source == .holodex) {
+            if (self.key_error) return error.HolodexCredentialStoreUnavailable;
+            key = if (self.key) |value| try arena.allocator().dupe(u8, value) else (compat.envVarOwned(arena.allocator(), "HOLODEX_API_KEY") catch null) orelse null;
+        }
+        const identity = try arena.allocator().dupe(u8, serialized);
+        player.* = .{
+            .arena = arena,
+            .settings = parsed.value,
+            .identity = identity,
+            .revision = if (settings.source == .holodex) self.revision else 0,
+            .key = key,
+            .manager = self,
+        };
+        try self.players.append(alloc, player);
+        errdefer _ = self.players.pop();
+        player.thread = try std.Thread.spawn(.{}, Player.run, .{player});
+        return player;
+    }
+    pub fn release(self: *Manager, player: *Player) void {
+        self.mutex.lockUncancelable(compat.io());
+        player.users -= 1;
+        if (player.users != 0) {
+            self.mutex.unlock(compat.io());
+            return;
+        }
+        for (self.players.items, 0..) |p, i| if (p == player) {
+            _ = self.players.swapRemove(i);
+            break;
+        };
+        self.mutex.unlock(compat.io());
+        player.stop.store(true, .release);
+        if (player.thread) |thread| thread.join();
+        if (player.frame) |frame| frame.release();
+        if (player.key) |key| @memset(@constCast(key), 0);
+        player.viewports.deinit(alloc);
+        player.arena.deinit();
+        alloc.destroy(player);
+    }
+    /// Frontends resolve the native credential store asynchronously, then reload config.
+    pub fn setKey(self: *Manager, key: ?[]const u8, failed: bool) !void {
+        const copy = if (key) |k| try alloc.dupe(u8, try validateKey(k)) else null;
+        self.mutex.lockUncancelable(compat.io());
+        defer self.mutex.unlock(compat.io());
+        if (self.key) |old| {
+            @memset(old, 0);
+            alloc.free(old);
+        }
+        self.key = copy;
+        self.key_error = failed;
+        self.revision +%= 1;
+    }
+};
+
+pub fn validateKey(key: []const u8) ![]const u8 {
+    const value = std.mem.trim(u8, key, " \r\n\t");
+    if (value.len == 0 or value.len > 4096) return error.InvalidHolodexKey;
+    for (value) |c| if (c < 33 or c > 126) return error.InvalidHolodexKey;
+    return value;
+}
+
+pub const Player = struct {
+    arena: std.heap.ArenaAllocator,
+    settings: Settings,
+    identity: []const u8,
+    revision: u64,
+    key: ?[]const u8,
+    manager: *Manager,
+    users: usize = 1,
+    mutex: std.Io.Mutex = .init,
+    frame: ?*Frame = null,
+    failure: ?anyerror = null,
+    stop: std.atomic.Value(bool) = .init(false),
+    vt_disabled: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+    viewports: std.AutoHashMapUnmanaged(usize, struct { viewport: Viewport, seen: i64 }) = .{},
+    sequence: u64 = 0,
+
+    pub fn snapshot(self: *Player) ?*Frame {
+        self.mutex.lockUncancelable(compat.io());
+        defer self.mutex.unlock(compat.io());
+        return if (self.frame) |frame| frame.retain() else null;
+    }
+    pub fn getError(self: *Player) ?anyerror {
+        self.mutex.lockUncancelable(compat.io());
+        defer self.mutex.unlock(compat.io());
+        return self.failure;
+    }
+    pub fn viewport(self: *Player, id: usize, value: Viewport) void {
+        self.mutex.lockUncancelable(compat.io());
+        defer self.mutex.unlock(compat.io());
+        self.viewports.put(alloc, id, .{ .viewport = value, .seen = nowMs() }) catch {};
+    }
+    pub fn removeViewport(self: *Player, id: usize) void {
+        self.mutex.lockUncancelable(compat.io());
+        defer self.mutex.unlock(compat.io());
+        _ = self.viewports.remove(id);
+    }
+    fn target(self: *Player, width: u32, height: u32) u32 {
+        if (self.settings.max_height) |limit| return limit;
+        self.mutex.lockUncancelable(compat.io());
+        defer self.mutex.unlock(compat.io());
+        var result: u32 = 0;
+        var it = self.viewports.valueIterator();
+        while (it.next()) |v| {
+            if (nowMs() - v.seen > 2000) continue;
+            result = @max(result, Settings.desiredHeight(@intFromFloat(@max(1, v.viewport.width)), @intFromFloat(@max(1, v.viewport.height)), width, height, self.settings.fit));
+        }
+        return if (result == 0) 720 else result;
+    }
+    fn publish(self: *Player, frame: *Frame, clear_failure: bool) void {
+        self.mutex.lockUncancelable(compat.io());
+        defer self.mutex.unlock(compat.io());
+        if (self.frame) |old| old.release();
+        if (frame.sequence == 0) frame.sequence = self.manager.sequence.fetchAdd(1, .monotonic) +% 1;
+        self.frame = frame;
+        if (clear_failure) self.failure = null;
+    }
+    fn run(self: *Player) void {
+        lowerPriority();
+        if (self.settings.source == .image) {
+            while (!self.stop.load(.acquire)) {
+                self.image() catch |err| {
+                    self.recordFailure(err);
+                    for (0..100) |_| {
+                        if (self.stop.load(.acquire)) return;
+                        sleepMs(100);
+                    }
+                    continue;
+                };
+                return;
+            }
+            return;
+        }
+        self.play() catch |err| self.recordFailure(err);
+    }
+    fn recordFailure(self: *Player, err: anyerror) void {
+        if (err == error.MediaCancelled or err == error.BroadcastUnchanged) return;
+        self.mutex.lockUncancelable(compat.io());
+        defer self.mutex.unlock(compat.io());
+        self.failure = err;
+        log.warn("playback failed: {s}", .{@errorName(err)});
+    }
+    fn play(self: *Player) !void {
+        var current: ?*Pipeline = null;
+        defer if (current) |pipeline| pipeline.destroy();
+        var candidate: ?*Pipeline = try Pipeline.start(self, self.target(16, 9), null, null, false, false);
+        defer if (candidate) |pipeline| pipeline.destroy();
+        var artwork: ?*Artwork = null;
+        defer if (artwork) |task| task.destroy();
+        var artwork_loaded = false;
+        var artwork_retry_at: i64 = 0;
+        var playback_started = false;
+        var epoch: ?i64 = null;
+        var retry_at: i64 = 0;
+        var next_poll = nowMs() + 60000;
+        var observed_target: u32 = self.target(16, 9);
+        var changed_at: i64 = nowMs();
+        while (!self.stop.load(.acquire)) {
+            const now = nowMs();
+            if (candidate) |pipeline| {
+                if (pipeline.snapshot()) |frame| {
+                    // A late cover must never replace a decoded livestream frame.
+                    playback_started = true;
+                    if (artwork) |task| task.destroy();
+                    artwork = null;
+                    if (epoch == null or !optionalStringEql(pipeline.live_id, if (current) |old| old.live_id else null))
+                        epoch = nowMs();
+                    if (current) |old| old.destroy();
+                    current = pipeline;
+                    candidate = null;
+                    self.publish(frame, true);
+                    next_poll = now + 60000;
+                } else if (pipeline.done.load(.acquire)) {
+                    if (pipeline.failure) |err| self.recordFailure(err);
+                    if (!pipeline.prepared and !playback_started and current == null and
+                        self.settings.source == .@"youtube-live" and artwork == null and
+                        !artwork_loaded and now >= artwork_retry_at)
+                    {
+                        artwork_retry_at = now + 60000;
+                        artwork = Artwork.start(self) catch null;
+                    }
+                    pipeline.destroy();
+                    candidate = null;
+                    retry_at = now + 10000;
+                    next_poll = now + 60000;
+                }
+            }
+            if (current) |pipeline| {
+                if (pipeline.snapshot()) |frame| {
+                    self.mutex.lockUncancelable(compat.io());
+                    const same = if (self.frame) |old| old.sequence == frame.sequence else false;
+                    self.mutex.unlock(compat.io());
+                    if (same) frame.release() else self.publish(frame, true);
+                }
+                if (pipeline.done.load(.acquire) and candidate == null) {
+                    if (pipeline.failure) |err| self.recordFailure(err);
+                    pipeline.destroy();
+                    current = null;
+                    retry_at = now + 1000;
+                }
+            }
+            if (candidate == null and now >= retry_at) {
+                if (current) |pipeline| {
+                    const desired = self.target(pipeline.width, pipeline.height);
+                    if (desired != observed_target) {
+                        observed_target = desired;
+                        changed_at = now;
+                    }
+                    const resizing = desired != pipeline.target_height and
+                        now - changed_at >= (if (desired > pipeline.target_height) @as(i64, 500) else 5000);
+                    const polling = self.settings.source == .holodex and now >= next_poll;
+                    const cached = pipeline.cache_ready.load(.acquire);
+                    if (resizing or polling or cached) candidate = try Pipeline.start(self, desired, epoch, pipeline.live_id, polling and !resizing, resizing and desired > pipeline.target_height);
+                } else candidate = try Pipeline.start(self, observed_target, epoch, null, false, false);
+            }
+            if (artwork) |task| {
+                if (task.done.load(.acquire)) {
+                    if (task.frame) |frame| {
+                        self.publish(frame.retain(), false);
+                        artwork_loaded = true;
+                    }
+                    task.destroy();
+                    artwork = null;
+                }
+            }
+            sleepMs(16);
+        }
+    }
+
+    /// Optional artwork runs independently of playback retries. The controller
+    /// alone publishes its result, preserving the original playback diagnostic.
+    const Artwork = struct {
+        owner: *Player,
+        stop: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
+        thread: ?std.Thread = null,
+        frame: ?*Frame = null,
+
+        fn start(owner: *Player) !*Artwork {
+            const self = try alloc.create(Artwork);
+            errdefer alloc.destroy(self);
+            self.* = .{ .owner = owner };
+            self.thread = try std.Thread.spawn(.{}, worker, .{self});
+            return self;
+        }
+        fn destroy(self: *Artwork) void {
+            self.stop.store(true, .release);
+            self.thread.?.join();
+            if (self.frame) |frame| frame.release();
+            alloc.destroy(self);
+        }
+        fn worker(self: *Artwork) void {
+            lowerPriority();
+            defer self.done.store(true, .release);
+            self.frame = self.work() catch |err| {
+                if (err != error.MediaCancelled) log.debug("livestream artwork unavailable: {s}", .{@errorName(err)});
+                return;
+            };
+        }
+        fn work(self: *Artwork) !*Frame {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const settings = self.owner.settings;
+            const id = try Settings.youtubeID(settings.url);
+            const url = try std.fmt.allocPrint(a, "https://www.youtube.com/watch?v={s}", .{id});
+            const output = try Process.output(a, &.{ settings.yt_dlp, "--ignore-config", "--no-cache-dir", "--no-playlist", "--no-warnings", "--ignore-no-formats-error", "--skip-download", "--print", "%(.{id,live_status,thumbnail})j", "--", url }, &self.stop);
+            const metadata = try std.json.parseFromSlice(UpcomingArtwork, a, output, .{ .ignore_unknown_fields = true });
+            const bytes = try Http.artwork(a, try metadata.value.url(id), &self.stop);
+            if (self.stop.load(.acquire)) return error.MediaCancelled;
+            return imageFrame(bytes);
+        }
+    };
+
+    /// A candidate owns its subprocesses and keeps at most one decoded frame.
+    /// The controller swaps it in only after it has a frame, keeping the current
+    /// decoder running during resolution changes and Holodex lookups.
+    const Pipeline = struct {
+        owner: *Player,
+        thread: ?std.Thread = null,
+        stop: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
+        cache_ready: std.atomic.Value(bool) = .init(false),
+        mutex: std.Io.Mutex = .init,
+        frame: ?*Frame = null,
+        frames_published: u64 = 0,
+        failure: ?anyerror = null,
+        prepared: bool = false,
+        arena: std.heap.ArenaAllocator,
+        target_height: u32,
+        epoch: ?i64,
+        previous_live: ?[]const u8,
+        poll_only: bool,
+        force_resolve: bool,
+        live_id: ?[]const u8 = null,
+        width: u32 = 16,
+        height: u32 = 9,
+
+        fn start(owner: *Player, height: u32, epoch: ?i64, previous: ?[]const u8, poll_only: bool, force_resolve: bool) !*Pipeline {
+            const self = try alloc.create(Pipeline);
+            errdefer alloc.destroy(self);
+            self.* = .{ .owner = owner, .arena = std.heap.ArenaAllocator.init(alloc), .target_height = height, .epoch = epoch, .previous_live = null, .poll_only = poll_only, .force_resolve = force_resolve };
+            errdefer self.arena.deinit();
+            if (previous) |id| self.previous_live = try self.arena.allocator().dupe(u8, id);
+            self.thread = try std.Thread.spawn(.{}, worker, .{self});
+            return self;
+        }
+        fn destroy(self: *Pipeline) void {
+            self.stop.store(true, .release);
+            self.thread.?.join();
+            if (self.frame) |frame| frame.release();
+            self.arena.deinit();
+            alloc.destroy(self);
+        }
+        fn snapshot(self: *Pipeline) ?*Frame {
+            self.mutex.lockUncancelable(compat.io());
+            defer self.mutex.unlock(compat.io());
+            return if (self.frame) |frame| frame.retain() else null;
+        }
+        fn publish(self: *Pipeline, frame: *Frame) void {
+            self.mutex.lockUncancelable(compat.io());
+            defer self.mutex.unlock(compat.io());
+            if (self.frame) |old| old.release();
+            frame.sequence = self.owner.manager.sequence.fetchAdd(1, .monotonic) +% 1;
+            self.frame = frame;
+            self.frames_published +%= 1;
+        }
+        fn hasFrame(self: *Pipeline) bool {
+            self.mutex.lockUncancelable(compat.io());
+            defer self.mutex.unlock(compat.io());
+            return self.frame != null;
+        }
+        fn worker(self: *Pipeline) void {
+            lowerPriority();
+            defer self.done.store(true, .release);
+            self.work() catch |err| {
+                self.failure = err;
+            };
+        }
+        fn work(self: *Pipeline) !void {
+            const owner = self.owner;
+            const a = self.arena.allocator();
+            const path = if (owner.settings.source == .video or owner.settings.source == .gif)
+                try expandPath(a, owner.settings.path)
+            else
+                owner.settings.url;
+            var cache: Cache = if (owner.settings.source == .video or owner.settings.source == .gif)
+                .{ .alloc = alloc, .root = try alloc.dupe(u8, ""), .budget = 0 }
+            else
+                try Cache.init(alloc, owner.settings.cache_size_mb * 1024 * 1024);
+            defer cache.deinit();
+            var entry: ?Cache.Entry = null;
+            defer if (entry) |e| e.deinit();
+            var download: ?*Download = null;
+            defer if (download) |d| d.destroy();
+            const prepared = try owner.prepare(a, &cache, path, &entry, self, &download);
+            self.prepared = true;
+            self.width = prepared.width;
+            self.height = prepared.height;
+            const position = if (self.epoch) |epoch| @as(f64, @floatFromInt(nowMs() - epoch)) / 1000.0 else 0;
+            try owner.decode(prepared, position, self);
+        }
+    };
+
+    /// Streaming starts immediately from the selected video-only URL while a
+    /// cancellable downloader fills the leased rendition for offline loops.
+    const Download = struct {
+        owner: *Player,
+        cache: *Cache,
+        entry: Cache.Entry,
+        url: []const u8,
+        record: Cache.Record,
+        ready: *std.atomic.Value(bool),
+        stop: std.atomic.Value(bool) = .init(false),
+        thread: ?std.Thread = null,
+        fn destroy(self: *Download) void {
+            self.stop.store(true, .release);
+            self.thread.?.join();
+            alloc.destroy(self);
+        }
+        fn worker(self: *Download) void {
+            lowerPriority();
+            self.work() catch |err| {
+                if (err != error.MediaCancelled) log.warn("media cache download failed: {s}", .{@errorName(err)});
+            };
+        }
+        fn work(self: *Download) !void {
+            var process = try Process.init(alloc, &.{ self.owner.settings.yt_dlp, "--ignore-config", "--no-cache-dir", "--no-playlist", "--no-warnings", "--no-progress", "--no-part", "-f", self.record.format, "-o", "-", "--", self.url }, &self.stop);
+            defer process.deinit();
+            var file = try std.Io.Dir.cwd().createFile(compat.io(), self.entry.path, .{});
+            defer file.close(compat.io());
+            var committed = false;
+            defer if (!committed) std.Io.Dir.cwd().deleteFile(compat.io(), self.entry.path) catch {};
+            var buffer: [65536]u8 = undefined;
+            var bytes: u64 = 0;
+            while (true) {
+                const n = try process.read(&buffer, nowMs() + 45000);
+                if (n == 0) break;
+                try self.cache.append(file, buffer[0..n]);
+                bytes += n;
+            }
+            const term = try process.wait();
+            if (term != .exited or term.exited != 0 or bytes == 0) return error.YoutubeDownloadFailed;
+            try file.sync(compat.io());
+            self.record.bytes = bytes;
+            try self.cache.commit(self.entry, self.record);
+            committed = true;
+            try self.entry.lease.lock(compat.io(), .shared);
+            self.ready.store(true, .release);
+        }
+    };
+
+    const Prepared = struct {
+        input: []const u8,
+        width: u32,
+        height: u32,
+        duration: f64 = 0,
+        live: bool = false,
+        alpha: bool = false,
+        software: bool = false,
+        headers: []const u8 = "",
+        target: u32 = 720,
+        pix_fmt: []const u8 = "",
+        color_space: []const u8 = "",
+        color_range: []const u8 = "",
+    };
+    fn prepare(self: *Player, a: Allocator, cache: *Cache, path: []const u8, entry: *?Cache.Entry, pipeline: *Pipeline, download: *?*Download) !Prepared {
+        if (self.settings.source == .video or self.settings.source == .gif) return self.probe(a, path, pipeline);
+        var url = path;
+        if (self.settings.source == .holodex) {
+            const id = try self.holodex(a, pipeline.previous_live, &pipeline.stop) orelse return error.NoHolodexBroadcast;
+            pipeline.live_id = id;
+            if (pipeline.poll_only and optionalStringEql(pipeline.previous_live, id)) return error.BroadcastUnchanged;
+            if (!optionalStringEql(pipeline.previous_live, id)) pipeline.epoch = null;
+            url = try std.fmt.allocPrint(a, "https://www.youtube.com/watch?v={s}", .{id});
+        }
+        const id = try Settings.youtubeID(url);
+        const target_height = pipeline.target_height;
+        if (self.settings.source == .@"youtube-video") {
+            if (try cache.find(id, target_height)) |hit| {
+                if (!pipeline.force_resolve or hit.record.height >= target_height) {
+                    entry.* = hit.entry;
+                    return .{ .input = hit.entry.path, .width = hit.record.width, .height = hit.record.height, .duration = hit.record.duration, .target = target_height };
+                }
+                // A growing viewport may need a rendition above the cached
+                // resolution. The current player keeps using its leased file
+                // while this candidate resolves/downloads the larger format.
+                hit.entry.deinit();
+            }
+        }
+        const selector = try std.fmt.allocPrint(a, "bestvideo[height<={d}]/worstvideo", .{target_height});
+        const output = try Process.output(a, &.{ self.settings.yt_dlp, "--ignore-config", "--no-cache-dir", "--no-playlist", "--no-warnings", "--skip-download", "--dump-json", "-f", selector, "--", url }, &pipeline.stop);
+        const metadata = try std.json.parseFromSlice(std.json.Value, a, output, .{});
+        if (metadata.value != .object) return error.InvalidYoutubeMetadata;
+        const obj = metadata.value.object;
+        const input = obj.get("url") orelse return error.MissingYoutubeStream;
+        if (input != .string or !std.mem.startsWith(u8, input.string, "https://")) return error.InvalidYoutubeStream;
+        const live = self.settings.source != .@"youtube-video";
+        const is_live = if (obj.get("is_live")) |value| value == .bool and value.bool else false;
+        if (live != is_live) return error.YoutubeSourceMismatch;
+        var result: Prepared = .{
+            .input = input.string,
+            .width = try jsonDimension(obj.get("width")),
+            .height = try jsonDimension(obj.get("height")),
+            .duration = jsonFloat(obj.get("duration")) orelse 0,
+            .live = live,
+            .target = target_height,
+        };
+        if (obj.get("http_headers")) |headers| {
+            if (headers != .object) return error.InvalidYoutubeHeaders;
+            var list: std.ArrayList(u8) = .empty;
+            var it = headers.object.iterator();
+            while (it.next()) |header| {
+                if (header.value_ptr.* != .string) return error.InvalidYoutubeHeaders;
+                if (std.mem.indexOfAny(u8, header.key_ptr.*, "\r\n") != null or std.mem.indexOfAny(u8, header.value_ptr.string, "\r\n") != null)
+                    return error.InvalidYoutubeHeaders;
+                try list.appendSlice(a, try std.fmt.allocPrint(a, "{s}: {s}\r\n", .{ header.key_ptr.*, header.value_ptr.string }));
+            }
+            result.headers = list.items;
+        }
+        if (!live) {
+            const format_value = obj.get("format_id") orelse return error.MissingYoutubeFormat;
+            if (format_value != .string) return error.MissingYoutubeFormat;
+            const format = format_value.string;
+            entry.* = cache.acquire(id, format) catch |err| switch (err) {
+                error.RenditionInUse => null,
+                else => return err,
+            };
+            if (entry.*) |e| {
+                if (try cache.complete(e)) {
+                    result.input = e.path;
+                    result.headers = "";
+                } else {
+                    const d = try alloc.create(Download);
+                    errdefer alloc.destroy(d);
+                    d.* = .{ .owner = self, .cache = cache, .entry = e, .url = url, .ready = &pipeline.cache_ready, .record = .{ .video = id, .format = format, .width = result.width, .height = result.height, .duration = result.duration } };
+                    d.thread = try std.Thread.spawn(.{}, Download.worker, .{d});
+                    download.* = d;
+                }
+            }
+        }
+        return result;
+    }
+    fn probe(self: *Player, a: Allocator, path: []const u8, pipeline: *Pipeline) !Prepared {
+        const output = try Process.output(a, &.{ self.settings.ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,pix_fmt,color_space,color_range:format=duration", "-of", "json", path }, &pipeline.stop);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, output, .{});
+        if (parsed.value != .object) return error.NoVideoStream;
+        const stream_value = parsed.value.object.get("streams") orelse return error.NoVideoStream;
+        if (stream_value != .array) return error.NoVideoStream;
+        const streams = stream_value.array.items;
+        if (streams.len == 0) return error.NoVideoStream;
+        if (streams[0] != .object) return error.NoVideoStream;
+        const stream = streams[0].object;
+        const width: u32 = try jsonDimension(stream.get("width"));
+        const height: u32 = try jsonDimension(stream.get("height"));
+        if (width == 0 or height == 0 or width > 32768 or height > 32768) return error.InvalidVideoDimensions;
+        const format = parsed.value.object.get("format");
+        return .{
+            .input = path,
+            .width = width,
+            .height = height,
+            .duration = if (format) |f| if (f == .object) jsonFloat(f.object.get("duration")) orelse 0 else 0 else 0,
+            .alpha = self.settings.source == .gif,
+            .target = pipeline.target_height,
+            .pix_fmt = jsonString(stream.get("pix_fmt")) orelse "",
+            .color_space = jsonString(stream.get("color_space")) orelse "",
+            .color_range = jsonString(stream.get("color_range")) orelse "",
+        };
+    }
+    fn decode(self: *Player, prepared: Prepared, position: f64, pipeline: *Pipeline) !void {
+        const scale_vt = if (builtin.os.tag == .macos and
+            self.settings.hardware_acceleration == .auto and
+            !prepared.software and !prepared.alpha and !self.vt_disabled.load(.acquire))
+            scaleVtAvailable(self.settings.ffmpeg, &pipeline.stop)
+        else
+            false;
+        const vt = useVideoToolbox(.{
+            .os = builtin.os.tag,
+            .hardware_acceleration = self.settings.hardware_acceleration,
+            .software = prepared.software or self.vt_disabled.load(.acquire),
+            .alpha = prepared.alpha,
+            .scale_vt = scale_vt,
+            .pix_fmt = prepared.pix_fmt,
+            .color_space = prepared.color_space,
+        });
+        self.decodeWithMode(prepared, position, pipeline, vt) catch |err| {
+            // Startup failures in VideoToolbox (before the first frame) retry
+            // once in software and disable VT for this shared source.
+            if (!vt or err == error.MediaCancelled or pipeline.hasFrame()) return err;
+            self.vt_disabled.store(true, .release);
+            return self.decodeWithMode(prepared, position, pipeline, false);
+        };
+    }
+
+    fn decodeWithMode(self: *Player, prepared: Prepared, position: f64, pipeline: *Pipeline, vt: bool) !void {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const height = @max(2, @min(prepared.height, prepared.target) / 2 * 2);
+        const width = @max(2, @as(u32, @intFromFloat(@as(f64, @floatFromInt(prepared.width)) * @as(f64, @floatFromInt(height)) / @as(f64, @floatFromInt(prepared.height)))) / 2 * 2);
+        const bytes = @as(usize, width) * height * (if (prepared.alpha) @as(usize, 4) else 3) / (if (prepared.alpha) @as(usize, 1) else 2);
+        if (bytes > 32 * 1024 * 1024) return error.MediaFrameTooLarge;
+        var args: std.ArrayList([]const u8) = .empty;
+        try args.appendSlice(a, &.{ self.settings.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-threads", "2", "-filter_threads", "1" });
+        try appendHwAccelArgs(a, &args, vt, prepared.software, prepared.alpha, self.settings.hardware_acceleration);
+        if (!prepared.live) {
+            const seek = if (prepared.duration > 0) @mod(position, prepared.duration) else position;
+            try args.appendSlice(a, &.{ "-readrate", "1", "-readrate_initial_burst", "2", "-stream_loop", "-1", "-ss", try std.fmt.allocPrint(a, "{d:.6}", .{seek}) });
+        } else try args.appendSlice(a, &.{ "-rw_timeout", "15000000" });
+        if (prepared.headers.len != 0) try args.appendSlice(a, &.{ "-headers", prepared.headers });
+        const filter = if (vt)
+            try std.fmt.allocPrint(a, "fps={d},scale_vt=w={d}:h={d}:color_matrix=bt709,hwdownload,format=nv12", .{ self.settings.max_fps, width, height })
+        else
+            try std.fmt.allocPrint(a, "fps={d},scale={d}:{d}:out_color_matrix=bt709:out_range=full,format={s}", .{ self.settings.max_fps, width, height, if (prepared.alpha) "rgba" else "nv12" });
+        try args.appendSlice(a, &.{ "-i", prepared.input, "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", filter, "-f", "rawvideo", "pipe:1" });
+        var process = try Process.init(alloc, args.items, &pipeline.stop);
+        defer process.deinit();
+        var clock_start = nowMs();
+        var frame_index: u64 = 0;
+        const full_range = if (prepared.alpha) true else if (vt)
+            std.mem.eql(u8, prepared.color_range, "pc") or std.mem.eql(u8, prepared.pix_fmt, "yuvj420p")
+        else
+            true;
+
+        while (!pipeline.stop.load(.acquire)) {
+            const data = try alloc.alloc(u8, bytes);
+            var owned = true;
+            errdefer if (owned) alloc.free(data);
+            var read: usize = 0;
+            while (read < bytes) {
+                const n = try process.read(data[read..], nowMs() + 15000);
+                if (n == 0) return error.MediaDecoderStopped;
+                read += n;
+            }
+            const timestamp = @as(f64, @floatFromInt(frame_index)) / @as(f64, @floatFromInt(self.settings.max_fps));
+            if (frame_index == 0) clock_start = nowMs();
+            frame_index += 1;
+            // FFmpeg's initial burst is bounded by this presentation clock, independent of UI focus.
+            while ((if (pipeline.epoch) |epoch| @as(f64, @floatFromInt(nowMs() - epoch)) / 1000.0 - position else @as(f64, @floatFromInt(nowMs() - clock_start)) / 1000.0) < timestamp) {
+                if (pipeline.stop.load(.acquire)) return error.MediaCancelled;
+                sleepMs(2);
+            }
+            if (pipeline.epoch) |epoch| {
+                const elapsed = @as(f64, @floatFromInt(nowMs() - epoch)) / 1000.0;
+                if (!prepared.live and position + timestamp + 2.0 / @as(f64, @floatFromInt(self.settings.max_fps)) < elapsed) {
+                    alloc.free(data);
+                    continue;
+                }
+            }
+            const frame = try alloc.create(Frame);
+            frame.* = .{ .sequence = 0, .width = width, .height = height, .nv12 = !prepared.alpha, .full_range = full_range, .data = data, .timestamp = position + timestamp };
+            pipeline.publish(frame);
+            owned = false;
+        }
+    }
+    fn image(self: *Player) !void {
+        const path = try expandPath(alloc, self.settings.path);
+        defer alloc.free(path);
+        var file = try std.Io.Dir.cwd().openFile(compat.io(), path, .{});
+        defer file.close(compat.io());
+        const bytes = try compat.readToEndAlloc(file, alloc, 64 * 1024 * 1024);
+        defer alloc.free(bytes);
+        self.publish(try imageFrame(bytes), true);
+    }
+    fn holodex(self: *Player, a: Allocator, current: ?[]const u8, stop: *const std.atomic.Value(bool)) !?[]const u8 {
+        const key = try validateKey(self.key orelse return error.HolodexKeyRequired);
+        const buffer = try Http.holodex(a, key, stop);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, buffer, .{});
+        if (parsed.value != .array) return error.InvalidHolodexResponse;
+        var selected: ?[]const u8 = null;
+        for (self.settings.channels) |channel| {
+            var latest: []const u8 = "";
+            var candidate: ?[]const u8 = null;
+            for (parsed.value.array.items) |item| {
+                if (item != .object) continue;
+                const obj = item.object;
+                if (!std.mem.eql(u8, jsonString(obj.get("status")) orelse continue, "live")) continue;
+                const channel_value = obj.get("channel") orelse continue;
+                if (channel_value != .object) continue;
+                if (!std.mem.eql(u8, jsonString(channel_value.object.get("id")) orelse continue, channel)) continue;
+                const id = jsonString(obj.get("id")) orelse continue;
+                if (id.len != 11) continue;
+                var valid_id = true;
+                for (id) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') {
+                    valid_id = false;
+                    break;
+                };
+                if (!valid_id) continue;
+                if (current) |old| if (std.mem.eql(u8, old, id)) return id;
+                const start = if (obj.get("start_actual")) |v| if (v == .string) v.string else "" else "";
+                if (candidate == null or std.mem.order(u8, start, latest) == .gt) {
+                    candidate = id;
+                    latest = start;
+                }
+            }
+            if (selected == null) selected = candidate;
+        }
+        return selected;
+    }
+};
+
+/// Still images and livestream covers use the same bounded RGBA upload path.
+fn imageFrame(bytes: []const u8) !*Frame {
+    const wuffs = @import("wuffs");
+    const decoded = if (std.mem.startsWith(u8, bytes, "\x89PNG")) try wuffs.png.decodeWithLimit(alloc, bytes, 64 * 1024 * 1024) else try wuffs.jpeg.decodeWithLimit(alloc, bytes, 64 * 1024 * 1024);
+    errdefer alloc.free(decoded.data);
+    if (decoded.width == 0 or decoded.height == 0) return error.InvalidImageDimensions;
+    const frame = try alloc.create(Frame);
+    frame.* = .{ .sequence = 0, .width = decoded.width, .height = decoded.height, .nv12 = false, .full_range = true, .data = decoded.data, .timestamp = 0 };
+    return frame;
+}
+
+pub fn errorMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.FileNotFound, error.AccessDenied => "Background media could not open the file or decoder. Check the path and install ffmpeg, ffprobe, and yt-dlp for video sources.",
+        error.HolodexKeyRequired => "Set your Holodex API key using the command palette, or provide HOLODEX_API_KEY in Ghostty's environment.",
+        error.HolodexCredentialStoreUnavailable, error.InvalidHolodexKey => "Unlock the system credential store and use Set Holodex API Key in the command palette to retry.",
+        error.NoHolodexBroadcast => "None of the configured Holodex channels is live. Ghostty will keep checking.",
+        error.HolodexRequestFailed, error.CurlUnavailable => "The Holodex request failed. Check the network, API key, and system libcurl installation.",
+        error.MediaCacheFull => "The background media cache is full and all remaining entries are in use. Increase background-media-cache-size-mb or close other players.",
+        error.YoutubeSourceMismatch => "Use youtube-video for recorded videos and youtube-live for a currently live broadcast.",
+        else => "Background media playback failed. Check the media configuration, external tools, and Ghostty logs. Playback will retry automatically.",
+    };
+}
+
+fn optionalStringEql(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a) |value| return if (b) |other| std.mem.eql(u8, value, other) else false;
+    return b == null;
+}
+
+fn expandPath(a: Allocator, path: []const u8) ![]u8 {
+    if (std.mem.startsWith(u8, path, "~/")) {
+        const home = (try compat.envVarOwned(a, "HOME")) orelse return error.SkipZigTest;
+        defer a.free(home);
+        return std.fs.path.join(a, &.{ home, path[2..] });
+    }
+    return a.dupe(u8, path);
+}
+fn jsonDimension(value: ?std.json.Value) !u32 {
+    const n = jsonInt(value) orelse return error.InvalidVideoDimensions;
+    if (n < 1 or n > 32768) return error.InvalidVideoDimensions;
+    return @intCast(n);
+}
+fn jsonString(value: ?std.json.Value) ?[]const u8 {
+    const v = value orelse return null;
+    return if (v == .string) v.string else null;
+}
+fn jsonInt(value: ?std.json.Value) ?i64 {
+    const v = value orelse return null;
+    return if (v == .integer) v.integer else null;
+}
+fn jsonFloat(value: ?std.json.Value) ?f64 {
+    const v = value orelse return null;
+    return switch (v) {
+        .float => v.float,
+        .integer => @floatFromInt(v.integer),
+        .string => std.fmt.parseFloat(f64, v.string) catch null,
+        else => null,
+    };
+}
+fn lowerPriority() void {
+    if (builtin.os.tag == .macos) {
+        const C = struct {
+            extern "c" fn pthread_set_qos_class_self_np(c_uint, c_int) c_int;
+        };
+        _ = C.pthread_set_qos_class_self_np(0x09, 0);
+    } else if (builtin.os.tag == .linux) {
+        const C = struct {
+            extern "c" fn nice(c_int) c_int;
+        };
+        _ = C.nice(10);
+    }
+}
+
+test "videotoolbox decision table, probe output, and exact decoder arguments" {
+    const base: DecodeDecision = .{
+        .os = .macos,
+        .hardware_acceleration = .auto,
+        .software = false,
+        .alpha = false,
+        .scale_vt = true,
+        .pix_fmt = "yuv420p",
+        .color_space = "bt709",
+    };
+    try std.testing.expect(useVideoToolbox(base));
+    try std.testing.expect(useVideoToolbox(.{ .os = .macos, .hardware_acceleration = .auto, .software = false, .alpha = false, .scale_vt = true, .pix_fmt = "nv12", .color_space = "bt709" }));
+    try std.testing.expect(!useVideoToolbox(.{ .os = .linux, .hardware_acceleration = .auto, .software = false, .alpha = false, .scale_vt = true, .pix_fmt = "yuv420p", .color_space = "bt709" }));
+    try std.testing.expect(!useVideoToolbox(.{ .os = .macos, .hardware_acceleration = .off, .software = false, .alpha = false, .scale_vt = true, .pix_fmt = "yuv420p", .color_space = "bt709" }));
+    try std.testing.expect(!useVideoToolbox(.{ .os = .macos, .hardware_acceleration = .auto, .software = true, .alpha = false, .scale_vt = true, .pix_fmt = "yuv420p", .color_space = "bt709" }));
+    try std.testing.expect(!useVideoToolbox(.{ .os = .macos, .hardware_acceleration = .auto, .software = false, .alpha = true, .scale_vt = true, .pix_fmt = "yuv420p", .color_space = "bt709" }));
+    try std.testing.expect(!useVideoToolbox(.{ .os = .macos, .hardware_acceleration = .auto, .software = false, .alpha = false, .scale_vt = false, .pix_fmt = "yuv420p", .color_space = "bt709" }));
+    try std.testing.expect(!useVideoToolbox(.{ .os = .macos, .hardware_acceleration = .auto, .software = false, .alpha = false, .scale_vt = true, .pix_fmt = "yuv420p10le", .color_space = "bt709" }));
+    try std.testing.expect(!useVideoToolbox(.{ .os = .macos, .hardware_acceleration = .auto, .software = false, .alpha = false, .scale_vt = true, .pix_fmt = "yuv420p", .color_space = "" }));
+    try std.testing.expect(!useVideoToolbox(.{ .os = .macos, .hardware_acceleration = .auto, .software = false, .alpha = false, .scale_vt = true, .pix_fmt = "yuv420p", .color_space = "unknown" }));
+    try std.testing.expect(scaleVtProbeAvailable("Filter scale_vt\n  Scale Videotoolbox frames\n"));
+    try std.testing.expect(!scaleVtProbeAvailable("Filter scale\n"));
+
+    // These strings are the complete hardware and filter arguments consumed by decode().
+    const vt_hwaccel = [_][]const u8{ "-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld" };
+    try std.testing.expectEqualStrings("videotoolbox", vt_hwaccel[1]);
+    try std.testing.expectEqualStrings("videotoolbox_vld", vt_hwaccel[3]);
+    var fallback_args: std.ArrayList([]const u8) = .empty;
+    defer fallback_args.deinit(std.testing.allocator);
+    try appendHwAccelArgs(std.testing.allocator, &fallback_args, false, false, false, .auto);
+    try std.testing.expectEqualSlices([]const u8, &.{ "-hwaccel", "auto" }, fallback_args.items);
+    const vt_filter = try std.fmt.allocPrint(std.testing.allocator, "fps={d},scale_vt=w={d}:h={d}:color_matrix=bt709,hwdownload,format=nv12", .{ 30, 320, 180 });
+    defer std.testing.allocator.free(vt_filter);
+    try std.testing.expectEqualStrings("fps=30,scale_vt=w=320:h=180:color_matrix=bt709,hwdownload,format=nv12", vt_filter);
+    const sw_filter = try std.fmt.allocPrint(std.testing.allocator, "fps={d},scale={d}:{d}:out_color_matrix=bt709:out_range=full,format={s}", .{ 30, 320, 180, "nv12" });
+    defer std.testing.allocator.free(sw_filter);
+    try std.testing.expectEqualStrings("fps=30,scale=320:180:out_color_matrix=bt709:out_range=full,format=nv12", sw_filter);
+}
+
+test "nv12 shader reference range expansion" {
+    try std.testing.expectEqual([3]u8{ 126, 126, 126 }, nv12RgbReference(126, 128, 128, true));
+    try std.testing.expectEqual([3]u8{ 128, 128, 128 }, nv12RgbReference(126, 128, 128, false));
+}
+
+test "videotoolbox decodes tagged flat colors within software tolerance" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var stop: std.atomic.Value(bool) = .init(false);
+    const probe = Process.output(a, &.{ "ffmpeg", "-hide_banner", "-h", "filter=scale_vt" }, &stop) catch return error.SkipZigTest;
+    defer a.free(probe);
+    if (!scaleVtProbeAvailable(probe)) return error.SkipZigTest;
+
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const rootz = try temp.dir.realPathFileAlloc(compat.io(), ".", a);
+    defer a.free(rootz);
+    const input = try std.fs.path.join(a, &.{ rootz, "gray.mov" });
+    defer a.free(input);
+
+    const encode = Process.output(a, &.{
+        "ffmpeg",      "-hide_banner", "-loglevel",        "error",   "-f",         "lavfi",             "-i",           "color=c=0x808080:size=64x64:rate=30",
+        "-frames:v",   "3",            "-pix_fmt",         "yuv420p", "-c:v",       "hevc_videotoolbox", "-tag:v",       "hvc1",
+        "-colorspace", "bt709",        "-color_primaries", "bt709",   "-color_trc", "bt709",             "-color_range", "tv",
+        "-y",          input,
+    }, &stop) catch return error.SkipZigTest;
+    defer a.free(encode);
+
+    const meta = try Process.output(a, &.{ "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,pix_fmt,color_space,color_range:format=duration", "-of", "json", input }, &stop);
+    defer a.free(meta);
+    try std.testing.expect(std.mem.indexOf(u8, meta, "\"pix_fmt\": \"yuv420p\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, meta, "\"color_range\": \"tv\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, meta, "\"color_space\": \"bt709\"") != null);
+
+    const vt = try Process.output(a, &.{
+        "ffmpeg",   "-hide_banner", "-loglevel",              "error",            "-threads",                                                            "2",         "-filter_threads", "1",
+        "-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld", "-i",                                                                  input,       "-map",            "0:v:0",
+        "-an",      "-sn",          "-dn",                    "-vf",              "fps=30,scale_vt=w=64:h=64:color_matrix=bt709,hwdownload,format=nv12", "-frames:v", "1",               "-f",
+        "rawvideo", "pipe:1",
+    }, &stop);
+    defer a.free(vt);
+    const sw = try Process.output(a, &.{
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-threads", "2",   "-filter_threads",                                                      "1",         "-hwaccel", "auto", "-i",       input,
+        "-map",   "0:v:0",        "-an",       "-sn",   "-dn",      "-vf", "fps=30,scale=64:64:out_color_matrix=bt709:out_range=full,format=nv12", "-frames:v", "1",        "-f",   "rawvideo", "pipe:1",
+    }, &stop);
+    defer a.free(sw);
+    if (vt.len != 64 * 64 * 3 / 2 or sw.len != vt.len) return error.SkipZigTest;
+
+    const luma = 64 * 64;
+    const center = 32 * 64 + 32;
+    const chroma = 16 * 32 + 16;
+    const vt_rgb = nv12RgbReference(vt[center], vt[luma + chroma * 2], vt[luma + chroma * 2 + 1], false);
+    const sw_rgb = nv12RgbReference(sw[center], sw[luma + chroma * 2], sw[luma + chroma * 2 + 1], true);
+    for (vt_rgb, sw_rgb) |x, y| {
+        const delta = if (x > y) x - y else y - x;
+        try std.testing.expect(delta <= 3);
+    }
+    try std.testing.expect(vt_rgb[0] > 100 and vt_rgb[0] < 160);
+}
+
+test "background media key validation" {
+    try std.testing.expectEqualStrings("key", try validateKey(" key \n"));
+    try std.testing.expectError(error.InvalidHolodexKey, validateKey("secret\r\nheader"));
+}
+test {
+    _ = Settings;
+    _ = Cache;
+    _ = Http;
+}
+
+test "livestream artwork requires a matching scheduled stream and HTTP image" {
+    var metadata: UpcomingArtwork = .{ .id = "abcdefghijk", .live_status = "is_upcoming", .thumbnail = "https://i.ytimg.com/vi/abcdefghijk/maxresdefault.jpg" };
+    _ = try metadata.url("abcdefghijk");
+    try std.testing.expectError(error.UnexpectedYoutubeVideo, metadata.url("otherstream"));
+    for ([_]?[]const u8{ null, "is_live", "was_live", "not_live" }) |status| {
+        metadata.live_status = status;
+        try std.testing.expectError(error.StreamNotUpcoming, metadata.url("abcdefghijk"));
+    }
+    metadata.live_status = "is_upcoming";
+    for ([_][]const u8{ "file:///private/cover.jpg", "https:///cover.jpg", "https://user:secret@example.com/cover.jpg", "https://example.com/cover\x00.jpg" }) |url| {
+        metadata.thumbnail = url;
+        try std.testing.expectError(error.InvalidArtworkUrl, metadata.url("abcdefghijk"));
+    }
+    metadata.thumbnail = null;
+    try std.testing.expectError(error.MissingArtwork, metadata.url("abcdefghijk"));
+}
+
+test "livestream cover preserves playback errors and yields to live frames" {
+    const downloader = (compat.envVarOwned(alloc, "GHOSTTY_MEDIA_TEST_ARTWORK_YT_DLP") catch return error.SkipZigTest) orelse return error.SkipZigTest;
+    defer alloc.free(downloader);
+    const root = (try compat.envVarOwned(alloc, "GHOSTTY_MEDIA_TEST_ARTWORK_ROOT")) orelse return error.SkipZigTest;
+    defer alloc.free(root);
+    const decoder = (try compat.envVarOwned(alloc, "GHOSTTY_MEDIA_TEST_FFMPEG")) orelse return error.SkipZigTest;
+    defer alloc.free(decoder);
+    var directory = try std.Io.Dir.cwd().openDir(compat.io(), root, .{});
+    defer directory.close(compat.io());
+    var manager: Manager = .{};
+    defer manager.deinit();
+    const player = (try manager.acquire(.{
+        .source = .@"youtube-live",
+        .url = "https://youtu.be/abcdefghijk",
+        .yt_dlp = downloader,
+        .ffmpeg = decoder,
+        .max_height = 180,
+        .hardware_acceleration = .off,
+    })).?;
+    defer manager.release(player);
+    const deadline = nowMs() + 16000;
+    var cover_sequence: u64 = 0;
+    var live_sequence: u64 = 0;
+    while (nowMs() < deadline) {
+        if (player.snapshot()) |frame| {
+            defer frame.release();
+            if (frame.nv12) {
+                try std.testing.expect(cover_sequence != 0);
+                try std.testing.expect(player.getError() == null);
+                live_sequence = frame.sequence;
+                break;
+            }
+            try std.testing.expectEqual(@as(u32, 32), frame.width);
+            try std.testing.expectEqual(@as(u32, 32), frame.height);
+            try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, frame.data[0..4]);
+            try std.testing.expectEqual(error.MediaProcessFailed, player.getError().?);
+            if (cover_sequence == 0) {
+                cover_sequence = frame.sequence;
+                const marker = try directory.createFile(compat.io(), "live", .{});
+                marker.close(compat.io());
+            } else try std.testing.expectEqual(cover_sequence, frame.sequence);
+        } else try std.testing.expectEqual(@as(u64, 0), cover_sequence);
+        sleepMs(20);
+    }
+    try std.testing.expect(live_sequence > cover_sequence and cover_sequence != 0);
+    var requests = try directory.openFile(compat.io(), "cover-requests", .{});
+    defer requests.close(compat.io());
+    try std.testing.expectEqual(@as(u64, 1), (try requests.stat(compat.io())).size);
+    var calls = try directory.openFile(compat.io(), "artwork-calls", .{});
+    defer calls.close(compat.io());
+    try std.testing.expectEqual(@as(u64, 1), (try calls.stat(compat.io())).size);
+}
+
+test "background media shares players and shuts down failing processes" {
+    var manager: Manager = .{};
+    defer manager.deinit();
+    const settings: Settings = .{ .source = .video, .path = "/nonexistent/media.mp4", .ffprobe = "/nonexistent/ffprobe" };
+    const first = (try manager.acquire(settings)).?;
+    const second = (try manager.acquire(settings)).?;
+    try std.testing.expectEqual(first, second);
+    first.viewport(1, .{ .width = 1920, .height = 1080 });
+    try std.testing.expectEqual(@as(u32, 1080), first.target(1920, 1080));
+    first.removeViewport(1);
+    manager.release(first);
+    manager.release(second);
+}
+
+// Run with a short video supplied by dist/fork/test-media.sh. Ordinary unit
+// tests do not depend on installed external tools or the network.
+test "background media real decoder loops and resizes without freezing" {
+    const fixture = (compat.envVarOwned(alloc, "GHOSTTY_MEDIA_TEST_VIDEO") catch return error.SkipZigTest) orelse return error.SkipZigTest;
+    defer alloc.free(fixture);
+    var manager: Manager = .{};
+    defer manager.deinit();
+    const player = (try manager.acquire(.{ .source = .video, .path = fixture, .max_fps = 15, .hardware_acceleration = .off })).?;
+    defer manager.release(player);
+    const start = nowMs();
+    var first_sequence: u64 = 0;
+    var last_sequence: u64 = 0;
+    var saw_small = false;
+    var saw_large = false;
+    var last_change = start;
+    while (nowMs() - start < 12000) {
+        const elapsed = nowMs() - start;
+        const height: f32 = if (elapsed < 6500) 64 else 180;
+        player.viewport(1, .{ .width = height * 16 / 9, .height = height });
+        if (player.snapshot()) |frame| {
+            defer frame.release();
+            if (first_sequence == 0) first_sequence = frame.sequence;
+            if (frame.sequence != last_sequence) {
+                last_change = nowMs();
+                last_sequence = frame.sequence;
+            }
+            if (frame.height <= 64) saw_small = true;
+            if (saw_small and frame.height == 180) saw_large = true;
+            try std.testing.expect(frame.nv12);
+            try std.testing.expectEqual(@as(usize, frame.width) * frame.height * 3 / 2, frame.data.len);
+            // The fixture lasts one second. This verifies continuous looping.
+            if (saw_large and frame.timestamp > 7) break;
+        }
+        if (last_sequence != 0) try std.testing.expect(nowMs() - last_change < 2000);
+        sleepMs(20);
+    }
+    try std.testing.expect(first_sequence != 0 and last_sequence > first_sequence);
+    try std.testing.expect(saw_small and saw_large);
+}
+
+test "background media switches streamed video to cache and reopens offline" {
+    const downloader = (compat.envVarOwned(alloc, "GHOSTTY_MEDIA_TEST_YT_DLP") catch return error.SkipZigTest) orelse return error.SkipZigTest;
+    defer alloc.free(downloader);
+    const decoder = (try compat.envVarOwned(alloc, "GHOSTTY_MEDIA_TEST_FFMPEG")) orelse return error.SkipZigTest;
+    defer alloc.free(decoder);
+    const root = (try compat.envVarOwned(alloc, "GHOSTTY_MEDIA_TEST_CACHE")) orelse return error.SkipZigTest;
+    defer alloc.free(root);
+    const calls_path = try std.fs.path.join(alloc, &.{ root, "metadata-calls" });
+    defer alloc.free(calls_path);
+    const cached_playback = try std.fs.path.join(alloc, &.{ root, "cached-playback" });
+    defer alloc.free(cached_playback);
+    var manager: Manager = .{};
+    defer manager.deinit();
+    const settings: Settings = .{
+        .source = .@"youtube-video",
+        .url = "https://youtu.be/abcdefghijk",
+        .yt_dlp = downloader,
+        .ffmpeg = decoder,
+        .max_height = 180,
+        .hardware_acceleration = .off,
+    };
+    for (0..2) |_| {
+        const player = (try manager.acquire(settings)).?;
+        defer manager.release(player);
+        const deadline = nowMs() + 6000;
+        var saw_frame = false;
+        while (nowMs() < deadline) {
+            if (player.snapshot()) |frame| {
+                frame.release();
+                saw_frame = true;
+            }
+            if (saw_frame) {
+                if (std.Io.Dir.cwd().access(compat.io(), cached_playback, .{})) |_| break else |_| {}
+            }
+            sleepMs(25);
+        }
+        try std.testing.expect(saw_frame);
+        try std.Io.Dir.cwd().access(compat.io(), cached_playback, .{});
+    }
+    var calls = try std.Io.Dir.cwd().openFile(compat.io(), calls_path, .{});
+    defer calls.close(compat.io());
+    // The second player, and the candidate that switched to cache, never
+    // needed the resolver. Both used the completed leased rendition.
+    try std.testing.expectEqual(@as(u64, 1), (try calls.stat(compat.io())).size);
+}

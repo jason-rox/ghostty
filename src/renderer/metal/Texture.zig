@@ -132,15 +132,15 @@ fn bppOf(pixel_format: mtl.MTLPixelFormat) usize {
         .r8snorm,
         .r8uint,
         .r8sint,
+        .stencil8,
+        => 1,
+
+        // 16-bit pixel formats
         .rg8unorm,
         .rg8unorm_srgb,
         .rg8snorm,
         .rg8uint,
         .rg8sint,
-        .stencil8,
-        => 1,
-
-        // 16-bit pixel formats
         .r16unorm,
         .r16snorm,
         .r16uint,

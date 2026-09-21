@@ -305,6 +305,8 @@ pub inline fn samplerOptions(self: Metal) Sampler.Options {
 pub const ImageTextureFormat = enum {
     /// 1 byte per pixel grayscale.
     gray,
+    /// 2 bytes per pixel interleaved chroma.
+    rg,
     /// 4 bytes per pixel RGBA.
     rgba,
     /// 4 bytes per pixel BGRA.
@@ -316,6 +318,7 @@ pub const ImageTextureFormat = enum {
     ) mtl.MTLPixelFormat {
         return switch (self) {
             .gray => if (srgb) .r8unorm_srgb else .r8unorm,
+            .rg => .rg8unorm,
             .rgba => if (srgb) .rgba8unorm_srgb else .rgba8unorm,
             .bgra => if (srgb) .bgra8unorm_srgb else .bgra8unorm,
         };

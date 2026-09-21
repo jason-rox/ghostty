@@ -581,6 +581,7 @@ pub const Surface = extern struct {
     };
 
     const Private = struct {
+        media_viewport: ?@import("../../../media/main.zig").Viewport = null,
         /// The configuration that this surface is using.
         config: ?*Config = null,
 
@@ -3494,12 +3495,36 @@ pub const Surface = extern struct {
         return window.isSuspended() != 0;
     }
 
+    fn syncMediaViewport(self: *Self) void {
+        const surface = self.core() orelse return;
+        const parent = ext.getAncestor(SplitTree, self.as(gtk.Widget)) orelse return;
+        const widget = self.private().render_surface.as(gtk.Widget);
+        const Rect = extern struct { x: f32, y: f32, width: f32, height: f32 };
+        const BoundsAPI = struct {
+            extern "c" fn gtk_widget_compute_bounds(*gtk.Widget, *gtk.Widget, *Rect) c_int;
+        };
+        var rect: Rect = undefined;
+        if (BoundsAPI.gtk_widget_compute_bounds(widget, parent.as(gtk.Widget), &rect) == 0) return;
+        const scale = self.getContentScale();
+        const viewport: @import("../../../media/main.zig").Viewport = .{
+            .x = rect.x * @as(f32, @floatCast(scale.x)),
+            .y = rect.y * @as(f32, @floatCast(scale.y)),
+            .width = @as(f32, @floatFromInt(parent.as(gtk.Widget).getWidth())) * @as(f32, @floatCast(scale.x)),
+            .height = @as(f32, @floatFromInt(parent.as(gtk.Widget).getHeight())) * @as(f32, @floatCast(scale.y)),
+        };
+        if (self.private().media_viewport) |old| if (std.meta.eql(old, viewport)) return;
+        self.private().media_viewport = viewport;
+        surface.mediaViewportCallback(viewport);
+    }
+
     fn renderSurfaceResize(
         _: *RenderSurface,
         width: c_int,
         height: c_int,
         self: *Self,
     ) callconv(.c) void {
+        self.syncMediaViewport();
+
         // Some debug output to help understand what GTK is telling us.
         {
             const widget = self.private().render_surface.as(gtk.Widget);

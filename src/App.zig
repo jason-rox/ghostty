@@ -23,6 +23,7 @@ const SurfaceList = std.ArrayListUnmanaged(*apprt.Surface);
 
 /// General purpose allocator
 alloc: Allocator,
+media: @import("media/main.zig").Manager = .{},
 
 /// The list of surfaces that are currently active.
 surfaces: SurfaceList,
@@ -144,6 +145,8 @@ pub fn deinit(self: *App) void {
     // should gracefully close all surfaces.
     assert(self.font_grid_set.count() == 0);
     self.font_grid_set.deinit();
+
+    self.media.deinit();
 
     // Clean up our render device. This must happen after all surfaces
     // are gone since their renderers borrow it.

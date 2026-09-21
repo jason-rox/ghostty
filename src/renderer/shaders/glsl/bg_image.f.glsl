@@ -5,12 +5,15 @@
 layout(origin_upper_left) in vec4 gl_FragCoord;
 
 layout(binding = 0) uniform sampler2D image;
+layout(binding = 1) uniform sampler2D chroma_image;
 
 flat in vec4 bg_color;
 flat in vec2 offset;
 flat in vec2 scale;
 flat in float opacity;
 flat in uint repeat;
+flat in uint nv12;
+flat in uint full_range;
 
 layout(location = 0) out vec4 out_FragColor;
 
@@ -39,9 +42,26 @@ void main() {
         rgba = vec4(0.0);
     } else {
         // We divide by the texture size to normalize for sampling.
-        rgba = texture(image, tex_coord / tex_size);
+        if (nv12 != 0u) {
+            vec2 tex_pixels = vec2(textureSize(image, 0));
+            float y = texture(image, clamp(tex_coord, vec2(0.5), tex_pixels - 0.5) / tex_pixels).r;
+            vec2 chroma_pixels = vec2(textureSize(chroma_image, 0));
+            vec2 uv = texture(chroma_image, clamp(tex_coord * 0.5, vec2(0.5), chroma_pixels - 0.5) / chroma_pixels).rg;
+            if (full_range != 0u) {
+                uv -= vec2(128.0 / 255.0);
+            } else {
+                y = (y - 16.0 / 255.0) * (255.0 / 219.0);
+                uv = (uv - vec2(128.0 / 255.0)) * (255.0 / 224.0);
+            }
+            float u = uv.x;
+            float v = uv.y;
+            rgba = vec4(clamp(vec3(y + 1.5748 * v, y - 0.187324 * u - 0.468124 * v, y + 1.8556 * u), 0.0, 1.0), 1.0);
+            if (use_linear_blending) rgba = linearize(rgba);
+        } else {
+            rgba = texture(image, tex_coord / tex_size);
+        }
 
-        if (!use_linear_blending) {
+        if (nv12 == 0u && !use_linear_blending) {
             rgba = unlinearize(rgba);
         }
 
