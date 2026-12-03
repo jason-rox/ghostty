@@ -424,6 +424,8 @@ pub const Application = extern struct {
             .open_uri = .init(rt_app),
         };
 
+        core_app.initConfigWatcher(rt_app, &config);
+
         // Signals
         _ = gobject.Object.signals.notify.connect(
             self,

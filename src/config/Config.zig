@@ -2617,6 +2617,18 @@ keybind: Keybinds = .{},
 /// This configuration can only be set via CLI arguments.
 @"config-default-files": bool = true,
 
+/// Automatically reload the configuration when the files that made up the
+/// loaded configuration change on disk. This includes the main configuration
+/// file and files referenced with `config-file`.
+///
+/// Edits that only change whitespace, blank lines, or comments are ignored.
+/// While any watched file is missing, nothing is reloaded. A restored file
+/// reloads only if its settings differ. A manual reload re-synchronizes the
+/// watched files.
+///
+/// The default value is `true`.
+@"config-auto-reload": bool = true,
+
 /// Confirms that a surface should be closed before closing it.
 ///
 /// This defaults to `true`. If set to `false`, surfaces will close without
@@ -4035,6 +4047,9 @@ _conditional_set: std.EnumSet(conditional.Key) = .{},
 /// as loadTheme which has more details on why.
 _replay_steps: std.ArrayList(Replay.Step) = .empty,
 
+/// Absolute paths of files that made up this loaded configuration.
+_loaded_files: std.ArrayList([:0]const u8) = .empty,
+
 /// Set to true if Ghostty was executed as xdg-terminal-exec on Linux.
 @"_xdg-terminal-exec": bool = false,
 
@@ -4126,6 +4141,7 @@ pub fn loadFile(self: *Config, alloc: Allocator, path: []const u8) !void {
 /// Load config from the given File.
 fn loadFsFile(self: *Config, alloc: Allocator, file: *std.Io.File, path: []const u8) !void {
     std.log.info("reading configuration file path={s}", .{path});
+    try self._loaded_files.append(self._arena.?.allocator(), try self._arena.?.allocator().dupeSentinel(u8, path, 0));
     var buf: [2048]u8 = undefined;
     var file_reader = file.reader(global.io(), &buf);
     const reader = &file_reader.interface;
@@ -4403,6 +4419,7 @@ pub fn loadCliArgs(self: *Config, alloc_gpa: Allocator) !void {
 
         var new_config = try self.cloneEmpty(alloc_gpa);
         errdefer new_config.deinit();
+        new_config._loaded_files.clearRetainingCapacity();
         var it = Replay.iterator(
             self._replay_steps.items[replay_len_start..replay_len_end],
             &new_config,
@@ -5192,7 +5209,13 @@ pub fn cloneEmpty(
     alloc_gpa: Allocator,
 ) Allocator.Error!Config {
     var result = try default(alloc_gpa);
+    errdefer result.deinit();
     result._conditional_state = self._conditional_state;
+    const alloc = result._arena.?.allocator();
+    try result._loaded_files.ensureTotalCapacity(alloc, self._loaded_files.items.len);
+    for (self._loaded_files.items) |path| {
+        result._loaded_files.appendAssumeCapacity(try alloc.dupeSentinel(u8, path, 0));
+    }
     return result;
 }
 
@@ -11372,4 +11395,51 @@ test "compatibility: window new-window" {
             cfg.@"macos-dock-drop-behavior",
         );
     }
+}
+
+test "config auto reload tracks loaded files through clone" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "include", .data = "background-media-opacity = 0.2\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "config", .data = "config-file = include\n" });
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPathFile(testing.io, "config", &buf)];
+
+    var cfg = try Config.default(alloc);
+    defer cfg.deinit();
+    try cfg.loadFile(alloc, path);
+    try cfg.loadRecursiveFiles(alloc);
+    try testing.expectEqual(@as(usize, 2), cfg._loaded_files.items.len);
+
+    var cloned = try cfg.clone(alloc);
+    defer cloned.deinit();
+    try testing.expectEqual(@as(usize, 2), cloned._loaded_files.items.len);
+    try testing.expectEqualStrings(cfg._loaded_files.items[0], cloned._loaded_files.items[0]);
+    try testing.expectEqualStrings(cfg._loaded_files.items[1], cloned._loaded_files.items[1]);
+}
+
+test "config auto reload tracks loaded files through conditional state" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "include", .data = "background-media-opacity = 0.2\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "config", .data = "config-file = include\ntheme = light:foo,dark:bar\n" });
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPathFile(testing.io, "config", &buf)];
+
+    var cfg = try Config.default(alloc);
+    defer cfg.deinit();
+    try cfg.loadFile(alloc, path);
+    try cfg.loadRecursiveFiles(alloc);
+    try cfg.finalize();
+    try testing.expectEqual(@as(usize, 2), cfg._loaded_files.items.len);
+
+    var conditional_config = (try cfg.changeConditionalState(.{ .theme = .dark })).?;
+    defer conditional_config.deinit();
+    try testing.expectEqual(@as(usize, 2), conditional_config._loaded_files.items.len);
+    try testing.expectEqualStrings(cfg._loaded_files.items[0], conditional_config._loaded_files.items[0]);
+    try testing.expectEqualStrings(cfg._loaded_files.items[1], conditional_config._loaded_files.items[1]);
 }

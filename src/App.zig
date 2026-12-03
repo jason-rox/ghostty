@@ -23,6 +23,8 @@ const SurfaceList = std.ArrayListUnmanaged(*apprt.Surface);
 
 /// General purpose allocator
 alloc: Allocator,
+watcher: ?configpkg.Watcher = null,
+watcher_context: ConfigWatcherContext = undefined,
 
 /// The list of surfaces that are currently active.
 surfaces: SurfaceList,
@@ -134,6 +136,8 @@ pub fn init(
 }
 
 pub fn deinit(self: *App) void {
+    self.stopConfigWatcher();
+
     // Clean up all our surfaces
     for (self.surfaces.items) |surface| surface.deinit();
     self.surfaces.deinit(self.alloc);
@@ -188,12 +192,52 @@ pub fn updateConfig(self: *App, rt_app: *apprt.App, config: *const Config) !void
     defer if (applied_) |*c| c.deinit();
     const applied: *const configpkg.Config = if (applied_) |*c| c else config;
 
+    if (self.watcher) |*watcher| watcher.update(config) catch |err| {
+        log.warn("configuration watcher update failed err={}", .{err});
+    };
+
     // Notify the apprt that the app has changed configuration.
     _ = try rt_app.performAction(
         .app,
         .config_change,
         .{ .config = applied },
     );
+}
+
+const ConfigWatcherContext = struct {
+    app: *App,
+    rt_app: *apprt.App,
+};
+
+fn configWatcherCallback(context: *anyopaque) void {
+    const watcher_context: *ConfigWatcherContext = @ptrCast(@alignCast(context));
+    log.info("configuration files changed, reloading", .{});
+    _ = (Mailbox{
+        .rt_app = watcher_context.rt_app,
+        .mailbox = &watcher_context.app.mailbox,
+    }).push(.reload_config, .{ .instant = {} });
+}
+
+/// Stop watching configuration files. Safe to call multiple times.
+pub fn stopConfigWatcher(self: *App) void {
+    if (self.watcher) |*watcher| {
+        watcher.deinit();
+        self.watcher = null;
+    }
+}
+
+/// Start watching the files that make up the initial configuration.
+pub fn initConfigWatcher(self: *App, rt_app: *apprt.App, config: *const Config) void {
+    if (self.watcher == null) {
+        self.watcher_context = .{ .app = self, .rt_app = rt_app };
+        self.watcher = configpkg.Watcher.init(self.alloc, .{
+            .context = &self.watcher_context,
+            .invoke = configWatcherCallback,
+        });
+    }
+    self.watcher.?.update(config) catch |err| {
+        log.warn("configuration watcher initialization failed err={}", .{err});
+    };
 }
 
 /// Add an initialized surface. This is really only for the runtime
@@ -291,6 +335,10 @@ fn drainMailbox(self: *App, rt_app: *apprt.App) !void {
             .new_window => |msg| try self.newWindow(rt_app, msg),
             .close => |surface| self.closeSurface(surface),
             .surface_message => |msg| try self.surfaceMessage(msg.surface, msg.message),
+            .reload_config => {
+                log.info("automatic configuration reload requested", .{});
+                try self.performAction(rt_app, .reload_config);
+            },
 
             // If we're quitting, then we set the quit flag and stop
             // draining the mailbox immediately. This lets us defer
@@ -563,6 +611,9 @@ pub const Message = union(enum) {
 
     /// Quit
     quit: void,
+
+    /// Reload the configuration from disk.
+    reload_config: void,
 
     /// A message for a specific surface.
     surface_message: struct {

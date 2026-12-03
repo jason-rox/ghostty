@@ -169,6 +169,7 @@ pub const App = struct {
     }
 
     pub fn terminate(self: *App) void {
+        self.core_app.stopConfigWatcher();
         if (self.keymap) |*v| v.deinit();
         self.config.deinit();
     }
@@ -1723,6 +1724,7 @@ pub const CAPI = struct {
         errdefer global.alloc().destroy(app);
         try app.init(core_app, config, opts.*);
         errdefer app.terminate();
+        core_app.initConfigWatcher(app, config);
 
         return app;
     }

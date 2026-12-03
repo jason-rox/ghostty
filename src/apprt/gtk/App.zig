@@ -47,6 +47,8 @@ pub fn run(self: *App) !void {
 }
 
 pub fn terminate(self: *App) void {
+    self.app.core().stopConfigWatcher();
+
     // We force deinitialize the app. We don't unref because other things
     // tend to have a reference at this point, so this just forces the
     // disposal now.
