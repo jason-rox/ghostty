@@ -233,6 +233,10 @@ pub fn initTarget(self: *const Metal, width: usize, height: usize) !Target {
     });
 }
 
+pub fn releasedGpuResources(self: *Metal) void {
+    self.layer.clearContents();
+}
+
 /// Present the provided target.
 pub inline fn present(self: *Metal, target: Target, sync: bool) !void {
     if (sync) {

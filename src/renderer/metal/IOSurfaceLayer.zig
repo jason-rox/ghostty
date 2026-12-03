@@ -81,6 +81,32 @@ pub inline fn setSurface(self: *IOSurfaceLayer, surface: *IOSurface) !void {
     }
 }
 
+pub fn clearContents(self: *IOSurfaceLayer) void {
+    _ = self.layer.retain();
+    var block = ClearContentsBlock.init(.{ .layer = self.layer.value }, &clearContentsCallback);
+    const NSThread = objc.getClass("NSThread").?;
+    if (NSThread.msgSend(bool, "isMainThread", .{})) {
+        clearContentsCallback(&block);
+    } else {
+        macos.dispatch.dispatch_async(
+            @ptrCast(macos.dispatch.queue.getMain()),
+            @ptrCast(&block),
+        );
+    }
+}
+
+const ClearContentsBlock = objc.Block(struct {
+    layer: objc.c.id,
+}, .{}, void);
+
+fn clearContentsCallback(
+    block: *const ClearContentsBlock.Context,
+) callconv(.c) void {
+    const layer = objc.Object.fromId(block.layer);
+    defer layer.release();
+    layer.setProperty("contents", @as(objc.c.id, null));
+}
+
 /// Sets the layer's `contents` to the provided IOSurface.
 ///
 /// Does not ensure this happens on the main thread.

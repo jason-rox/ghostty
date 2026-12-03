@@ -1247,6 +1247,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // frees all GPU resources.
                 sc.deinit();
                 self.swap_chain = null;
+                // Don't reveal a purged IOSurface before the next frame.
+                if (@hasDecl(GraphicsAPI, "releasedGpuResources")) self.api.releasedGpuResources();
             }
 
             // Release the shaders as well if we're unrealized.
