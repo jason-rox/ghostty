@@ -728,6 +728,8 @@ foreground: Color = .{ .r = 0xFF, .g = 0xFF, .b = 0xFF },
 @"background-media-hardware-acceleration": @import("../media/Settings.zig").Acceleration = .auto,
 /// Persistent YouTube cache budget in MiB, including partial downloads.
 @"background-media-cache-size-mb": u64 = 10240,
+/// Network required before youtube-video, youtube-live, and holodex sources fetch from YouTube: the Wi-Fi SSID, or the connection name for other primary connections such as Ethernet. Elsewhere, or while the network is unknown, only cached youtube-video renditions play; otherwise the normal background is shown. Unset allows any network. macOS asks for Location Services access to read the SSID.
+@"background-media-network": ?[:0]const u8 = null,
 /// FFmpeg executable name or absolute path, not a shell command.
 @"background-media-ffmpeg-path": [:0]const u8 = "ffmpeg",
 /// ffprobe executable name or absolute path, not a shell command.

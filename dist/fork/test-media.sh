@@ -66,11 +66,15 @@ artwork = root / "artwork-yt-dlp"
 artwork.write_text(f'''#!/usr/bin/env python3
 import json, pathlib, sys
 root = pathlib.Path({str(root)!r})
+vid = sys.argv[-1].rsplit("/", 1)[-1]
 if "--ignore-no-formats-error" in sys.argv:
+    if vid != "abcdefghijk": sys.exit(1)
     with (root / "artwork-calls").open("ab") as calls: calls.write(b"x")
     print(json.dumps(dict(id="abcdefghijk", live_status="is_upcoming", thumbnail=(root / "server-url").read_text() + "/cover.png")))
-elif (root / "live").exists():
+elif (root / "live").exists() and vid == "abcdefghijk":
     print(json.dumps(dict(url="https://example.invalid/video", width=320, height=180, is_live=True)))
+elif (root / ("live-" + vid)).exists():
+    print(json.dumps(dict(url="https://example.invalid/" + vid, width=320, height=180, is_live=True)))
 else:
     sys.exit(1)
 ''')

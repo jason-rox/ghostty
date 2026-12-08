@@ -99,6 +99,7 @@ these tools with your package manager. Finder-launched apps also search
 | `background-media-max-height`            | unset     | Fixed decode height ceiling, 2–8192; unset follows visible viewports        |
 | `background-media-hardware-acceleration` | `auto`    | Try FFmpeg hardware decoding, then software; `off` forces software          |
 | `background-media-cache-size-mb`         | `10240`   | Total persistent rendition budget in MiB                                    |
+| `background-media-network`               | unset     | Required Wi-Fi SSID or primary connection name for YouTube fetches          |
 | `background-media-ffmpeg-path`           | `ffmpeg`  | Decoder executable                                                          |
 | `background-media-ffprobe-path`          | `ffprobe` | Metadata executable                                                         |
 | `background-media-yt-dlp-path`           | `yt-dlp`  | YouTube resolver/downloader executable                                      |
@@ -125,6 +126,27 @@ the terminal background and explicit cell backgrounds, so full-screen programs
 that paint their own background still show it. Selection, search highlights,
 reverse video, and Kitty graphics are drawn without media. Window transparency
 from `background-opacity` is unchanged.
+
+## Network restriction
+
+Set `background-media-network` to restrict YouTube fetching by network. It
+applies to `youtube-video`, `youtube-live`, and Holodex. When the primary
+connection is Wi-Fi, the value is the exact SSID; otherwise it is the exact
+connection name (the NetworkManager connection ID on Linux or the network
+service name on macOS, such as `USB 10/100/1G/2.5G LAN`). Comparison is exact.
+
+On any other network, and while the current network is unknown, Ghostty does
+not resolve or download YouTube media and shows the normal background instead.
+Completed cached `youtube-video` renditions remain playable on any network.
+If the network stops matching during lookup, download, or playback, those
+transfers stop and the media frame is cleared; playback resumes automatically
+when the matching network returns. This expected state produces no desktop
+notification. Leaving the setting empty or unset allows every network.
+
+macOS uses Location Services to read Wi-Fi SSIDs, so Ghostty may ask for
+location access when this restriction is active. Ethernet and other non-Wi-Fi
+service names do not require that permission. Linux support requires
+NetworkManager.
 
 ## Cache
 
@@ -157,8 +179,9 @@ cache budget, shared-lease, corruption, and offline-lookup tests. Run
 video that loops through downscaling and upscaling. It also checks the pre-
 playback wait, streamed playback before the download completes, in-progress
 download reuse across resizes, the streamed-to-cache handoff, offline
-reopening, and the scheduled-cover-to-live transition with local resolver
-fixtures. A loopback HTTP server checks artwork downloads and response limits.
+reopening, network-restriction blocking and resumption, cached playback on a
+mismatched network, and the scheduled-cover-to-live transition with local
+resolver fixtures. A loopback HTTP server checks artwork downloads and response limits.
 Neither command accesses YouTube or Holodex. Set `ZIG` to select a Zig
 executable for the script.
 

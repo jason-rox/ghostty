@@ -164,6 +164,7 @@ pub const Manager = struct {
     players: std.ArrayList(*Player) = .empty,
     key: ?[]u8 = null,
     key_error: bool = false,
+    network: ?[]u8 = null,
     sequence: std.atomic.Value(u64) = .init(0),
     revision: u64 = 0,
     teardowns: std.atomic.Value(usize) = .init(0),
@@ -176,6 +177,7 @@ pub const Manager = struct {
             @memset(key, 0);
             alloc.free(key);
         }
+        if (self.network) |network| alloc.free(network);
     }
     pub fn acquire(self: *Manager, settings: Settings) !?*Player {
         if (settings.source == .none) return null;
@@ -266,6 +268,31 @@ pub const Manager = struct {
         self.key = copy;
         self.key_error = failed;
         self.revision +%= 1;
+    }
+
+    pub fn setNetwork(self: *Manager, name: ?[]const u8) !void {
+        const copy = if (name) |value|
+            if (value.len == 0) null else try alloc.dupe(u8, value)
+        else
+            null;
+        self.mutex.lockUncancelable(compat.io());
+        defer self.mutex.unlock(compat.io());
+        if (self.network) |old| alloc.free(old);
+        self.network = copy;
+    }
+
+    fn onNetwork(self: *Manager, required: []const u8) bool {
+        self.mutex.lockUncancelable(compat.io());
+        defer self.mutex.unlock(compat.io());
+        const current = self.network orelse return false;
+        return std.mem.eql(u8, current, required);
+    }
+
+    pub fn wantsNetwork(self: *Manager) bool {
+        self.mutex.lockUncancelable(compat.io());
+        defer self.mutex.unlock(compat.io());
+        for (self.players.items) |player| if (player.settings.gatesNetwork()) return true;
+        return false;
     }
 };
 
@@ -368,8 +395,23 @@ pub const Playback = struct {
                 result.redraw = true;
                 return result;
             }
+            if (player.isBlocked()) {
+                if (self.current) |current| self.releasePlayer(viewport_id, current);
+                self.current = player;
+                self.pending = null;
+                result.redraw = self.frame != null;
+                self.clearFrame();
+                self.current_error = null;
+                self.pending_error = null;
+                return result;
+            }
         }
         const player = self.current orelse return result;
+        if (player.isBlocked()) {
+            result.redraw = self.frame != null;
+            self.clearFrame();
+            return result;
+        }
         const frame = player.snapshot() orelse return result;
         if (self.frame) |old| {
             if (old.sequence == frame.sequence) {
@@ -426,6 +468,7 @@ pub const Player = struct {
     download: ?*Download = null,
     failure: ?anyerror = null,
     stop: std.atomic.Value(bool) = .init(false),
+    blocked: std.atomic.Value(bool) = .init(false),
     vt_disabled: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
     viewports: std.AutoHashMapUnmanaged(usize, struct { viewport: Viewport, fit: Settings.Fit, seen: i64 }) = .{},
@@ -440,6 +483,34 @@ pub const Player = struct {
         self.mutex.lockUncancelable(compat.io());
         defer self.mutex.unlock(compat.io());
         return self.failure;
+    }
+    pub fn isBlocked(self: *Player) bool {
+        return self.blocked.load(.acquire);
+    }
+    fn fetchAllowed(self: *Player) bool {
+        if (!self.settings.gatesNetwork()) return true;
+        return self.manager.onNetwork(self.settings.network.?);
+    }
+    fn setBlocked(self: *Player, value: bool) bool {
+        const was = self.blocked.swap(value, .acq_rel);
+        if (was or !value) return false;
+        log.info("background media paused by network restriction", .{});
+        self.mutex.lockUncancelable(compat.io());
+        defer self.mutex.unlock(compat.io());
+        const frame = self.frame orelse return false;
+        frame.release();
+        self.frame = null;
+        return true;
+    }
+    fn dropDownload(self: *Player) void {
+        self.mutex.lockUncancelable(compat.io());
+        const download = if (self.download) |download|
+            if (download.ready.load(.acquire)) null else download
+        else
+            null;
+        if (download != null) self.download = null;
+        self.mutex.unlock(compat.io());
+        if (download) |value| value.release();
     }
     pub fn viewport(self: *Player, id: usize, value: Viewport, fit: Settings.Fit) void {
         self.mutex.lockUncancelable(compat.io());
@@ -490,7 +561,7 @@ pub const Player = struct {
         self.play() catch |err| self.recordFailure(err);
     }
     fn recordFailure(self: *Player, err: anyerror) void {
-        if (err == error.MediaCancelled or err == error.BroadcastUnchanged) return;
+        if (err == error.MediaCancelled or err == error.BroadcastUnchanged or err == error.MediaNetworkBlocked) return;
         self.mutex.lockUncancelable(compat.io());
         defer self.mutex.unlock(compat.io());
         self.failure = err;
@@ -512,8 +583,36 @@ pub const Player = struct {
         var next_poll = nowMs() + 60000;
         var observed_target: u32 = initial_target;
         var changed_at: i64 = nowMs();
+        var was_blocked = false;
         while (!self.stop.load(.acquire)) {
             const now = nowMs();
+            const allowed = self.fetchAllowed();
+            if (!allowed) {
+                if (candidate) |pipeline| {
+                    if (pipeline.remote.load(.acquire)) {
+                        pipeline.destroy();
+                        candidate = null;
+                        retry_at = now + 10000;
+                    }
+                }
+                if (current) |pipeline| {
+                    if (pipeline.remote.load(.acquire)) {
+                        pipeline.destroy();
+                        current = null;
+                        retry_at = now + 10000;
+                    }
+                }
+                if (artwork) |task| {
+                    task.destroy();
+                    artwork = null;
+                }
+                self.dropDownload();
+                was_blocked = true;
+            } else if (was_blocked) {
+                retry_at = now;
+                artwork_retry_at = 0;
+                was_blocked = false;
+            }
             if (candidate) |pipeline| {
                 if (pipeline.hasFrame()) {
                     // A late cover must never replace a decoded livestream frame.
@@ -531,7 +630,7 @@ pub const Player = struct {
                     if (pipeline.failure) |err| self.recordFailure(err);
                     if (!pipeline.prepared and !playback_started and current == null and
                         self.settings.source == .@"youtube-live" and artwork == null and
-                        !artwork_loaded and now >= artwork_retry_at)
+                        allowed and !artwork_loaded and now >= artwork_retry_at)
                     {
                         artwork_retry_at = now + 60000;
                         artwork = Artwork.start(self) catch null;
@@ -550,6 +649,13 @@ pub const Player = struct {
                     retry_at = now + 1000;
                 }
             }
+            const cleared_frame = if (allowed or current != null)
+                self.setBlocked(false)
+            else if (candidate == null)
+                self.setBlocked(true)
+            else
+                false;
+            if (cleared_frame) artwork_loaded = false;
             if (candidate == null and now >= retry_at) {
                 if (current) |pipeline| {
                     const desired = self.target(pipeline.width, pipeline.height) orelse pipeline.target_height;
@@ -631,6 +737,7 @@ pub const Player = struct {
         thread: ?std.Thread = null,
         stop: std.atomic.Value(bool) = .init(false),
         done: std.atomic.Value(bool) = .init(false),
+        remote: std.atomic.Value(bool) = .init(false),
         mutex: std.Io.Mutex = .init,
         frame: ?*Frame = null,
         download: ?*Download = null,
@@ -833,10 +940,16 @@ pub const Player = struct {
         color_space: []const u8 = "",
         color_range: []const u8 = "",
     };
+    fn beginFetch(self: *Player, pipeline: *Pipeline) !void {
+        pipeline.remote.store(true, .release);
+        if (!self.fetchAllowed()) return error.MediaNetworkBlocked;
+    }
+
     fn prepare(self: *Player, a: Allocator, cache: *Cache, path: []const u8, entry: *?Cache.Entry, pipeline: *Pipeline) !Prepared {
         if (self.settings.source == .video or self.settings.source == .gif) return self.probe(a, path, pipeline);
         var url = path;
         if (self.settings.source == .holodex) {
+            try self.beginFetch(pipeline);
             const id = try self.holodex(a, pipeline.previous_live, &pipeline.stop) orelse return error.NoHolodexBroadcast;
             pipeline.live_id = id;
             if (pipeline.poll_only and optionalStringEql(pipeline.previous_live, id)) return error.BroadcastUnchanged;
@@ -847,7 +960,7 @@ pub const Player = struct {
         const target_height = pipeline.target_height;
         if (self.settings.source == .@"youtube-video") {
             if (try cache.find(id, target_height)) |hit| {
-                if (!pipeline.force_resolve or hit.record.height >= target_height) {
+                if (!pipeline.force_resolve or hit.record.height >= target_height or !self.fetchAllowed()) {
                     entry.* = hit.entry;
                     return .{ .input = hit.entry.path, .width = hit.record.width, .height = hit.record.height, .duration = hit.record.duration, .target = target_height };
                 }
@@ -858,6 +971,7 @@ pub const Player = struct {
             }
         }
         const selector = try std.fmt.allocPrint(a, "bestvideo[height<={d}]/worstvideo", .{target_height});
+        try self.beginFetch(pipeline);
         const output = try Process.output(a, &.{ self.settings.yt_dlp, "--ignore-config", "--no-cache-dir", "--no-playlist", "--no-warnings", "--skip-download", "--dump-json", "-f", selector, "--", url }, &pipeline.stop);
         const metadata = try std.json.parseFromSlice(std.json.Value, a, output, .{});
         if (metadata.value != .object) return error.InvalidYoutubeMetadata;
@@ -936,7 +1050,9 @@ pub const Player = struct {
                 }
             }
         }
-        if (std.mem.eql(u8, result.input, input.string)) {
+        const remote_input = std.mem.eql(u8, result.input, input.string);
+        pipeline.remote.store(remote_input, .release);
+        if (remote_input) {
             if (jsonFloat(obj.get("available_at"))) |at| {
                 // YouTube answers 403 until this pre-playback wait ends.
                 if (std.math.isFinite(at)) {
@@ -1439,6 +1555,113 @@ fn waitForPlaybackFrame(playback: *Playback, viewport_id: usize) !void {
     return error.PlaybackFrameTimeout;
 }
 
+test "background media network gate matching matrix" {
+    var manager: Manager = .{};
+    var player: Player = .{
+        .arena = std.heap.ArenaAllocator.init(alloc),
+        .settings = .{ .source = .@"youtube-live", .url = "https://youtu.be/abcdefghijk", .network = "Home" },
+        .identity = "",
+        .revision = 0,
+        .key = null,
+        .manager = &manager,
+    };
+    defer player.viewports.deinit(alloc);
+    defer player.arena.deinit();
+
+    try std.testing.expect(player.settings.gatesNetwork());
+    try std.testing.expect(!player.fetchAllowed());
+    try manager.setNetwork("Cafe");
+    try std.testing.expect(!player.fetchAllowed());
+    try manager.setNetwork("Home");
+    try std.testing.expect(player.fetchAllowed());
+    try manager.setNetwork("");
+    try std.testing.expect(!player.fetchAllowed());
+
+    player.settings.network = null;
+    try std.testing.expect(!player.settings.gatesNetwork());
+    try std.testing.expect(player.fetchAllowed());
+    player.settings.network = "";
+    try std.testing.expect(!player.settings.gatesNetwork());
+    try std.testing.expect(player.fetchAllowed());
+    player.settings.network = "Home";
+    player.settings.source = .video;
+    try std.testing.expect(!player.settings.gatesNetwork());
+    try std.testing.expect(player.fetchAllowed());
+    player.settings.source = .holodex;
+    try std.testing.expect(player.settings.gatesNetwork());
+    try manager.setNetwork("Home");
+    try std.testing.expect(player.fetchAllowed());
+    manager.deinit();
+}
+
+test "background media manager wants network only while gated player exists" {
+    var manager: Manager = .{};
+    const settings: Settings = .{
+        .source = .@"youtube-live",
+        .url = "https://youtu.be/abcdefghijk",
+        .network = "Home",
+        .yt_dlp = "/nonexistent/yt-dlp",
+    };
+    try std.testing.expect(!manager.wantsNetwork());
+    const player = (try manager.acquire(settings)).?;
+    try std.testing.expect(manager.wantsNetwork());
+    manager.release(player);
+    try std.testing.expect(!manager.wantsNetwork());
+    manager.deinit();
+}
+
+test "background media network block is silent and frameless" {
+    var manager: Manager = .{};
+    defer manager.deinit();
+    try manager.setNetwork("Cafe");
+    const player = (try manager.acquire(.{
+        .source = .@"youtube-live",
+        .url = "https://youtu.be/abcdefghijk",
+        .network = "Home",
+        .yt_dlp = "/nonexistent/yt-dlp",
+        .ffmpeg = "/nonexistent/ffmpeg",
+    })).?;
+    defer manager.release(player);
+    const deadline = nowMs() + 3000;
+    while (nowMs() < deadline and !player.isBlocked()) sleepMs(10);
+    try std.testing.expect(player.isBlocked());
+    try std.testing.expectEqual(@as(?anyerror, null), player.getError());
+    const frame = player.snapshot();
+    defer if (frame) |value| value.release();
+    try std.testing.expectEqual(@as(?*Frame, null), frame);
+}
+
+test "background media blocked replacement clears the current frame" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try pngFixturePath(&tmp, "network-current.png");
+    defer alloc.free(path);
+    var manager: Manager = .{};
+    defer manager.deinit();
+    try manager.setNetwork("Cafe");
+    var playback: Playback = .{ .manager = &manager };
+    defer playback.deinit(95);
+
+    try playback.reset(95, .{ .source = .image, .path = path });
+    try waitForPlaybackFrame(&playback, 95);
+    try playback.reset(95, .{
+        .source = .@"youtube-live",
+        .url = "https://youtu.be/abcdefghijk",
+        .network = "Home",
+        .yt_dlp = "/nonexistent/yt-dlp",
+    });
+    const replacement = playback.pending.?;
+    const deadline = nowMs() + 3000;
+    while (nowMs() < deadline) {
+        _ = playback.refresh(95, .{ .width = 64, .height = 64 }, .cover);
+        if (playback.frame == null) break;
+        sleepMs(10);
+    }
+    try std.testing.expectEqual(@as(?*Frame, null), playback.frame);
+    try std.testing.expectEqual(replacement, playback.current.?);
+    try std.testing.expectEqual(@as(?*Player, null), playback.pending);
+}
+
 test "background media replacement retains current frame until first frame" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1723,6 +1946,152 @@ test "background media switches streamed video to cache and reopens offline" {
     // The second player, and the candidate that switched to cache, never
     // needed the resolver. Both used the completed leased rendition.
     try std.testing.expectEqual(@as(u64, 1), (try calls.stat(compat.io())).size);
+}
+
+test "background media live stream stops and resumes with the required network" {
+    const downloader = (compat.envVarOwned(alloc, "GHOSTTY_MEDIA_TEST_ARTWORK_YT_DLP") catch return error.SkipZigTest) orelse return error.SkipZigTest;
+    defer alloc.free(downloader);
+    const decoder = (try compat.envVarOwned(alloc, "GHOSTTY_MEDIA_TEST_FFMPEG")) orelse return error.SkipZigTest;
+    defer alloc.free(decoder);
+    const root = (try compat.envVarOwned(alloc, "GHOSTTY_MEDIA_TEST_ARTWORK_ROOT")) orelse return error.SkipZigTest;
+    defer alloc.free(root);
+    const marker_path = try std.fs.path.join(alloc, &.{ root, "live-NetworkLive" });
+    defer alloc.free(marker_path);
+    const marker = try std.Io.Dir.cwd().createFile(compat.io(), marker_path, .{});
+    marker.close(compat.io());
+
+    var manager: Manager = .{};
+    defer manager.deinit();
+    try manager.setNetwork("Home");
+    const player = (try manager.acquire(.{
+        .source = .@"youtube-live",
+        .url = "https://youtu.be/NetworkLive",
+        .network = "Home",
+        .yt_dlp = downloader,
+        .ffmpeg = decoder,
+        .max_height = 180,
+        .hardware_acceleration = .off,
+    })).?;
+    defer manager.release(player);
+
+    var deadline = nowMs() + 8000;
+    var streaming = false;
+    while (nowMs() < deadline) {
+        if (player.snapshot()) |frame| {
+            defer frame.release();
+            if (frame.nv12) {
+                streaming = true;
+                break;
+            }
+        }
+        sleepMs(20);
+    }
+    try std.testing.expect(streaming);
+
+    try manager.setNetwork("Cafe");
+    deadline = nowMs() + 2000;
+    var cleared = false;
+    while (nowMs() < deadline) {
+        const frame = player.snapshot();
+        if (frame) |value| value.release();
+        if (player.isBlocked() and frame == null) {
+            cleared = true;
+            break;
+        }
+        sleepMs(10);
+    }
+    try std.testing.expect(cleared);
+    try std.testing.expectEqual(@as(?anyerror, null), player.getError());
+
+    try manager.setNetwork("Home");
+    deadline = nowMs() + 5000;
+    var resumed = false;
+    while (nowMs() < deadline) {
+        if (player.snapshot()) |frame| {
+            defer frame.release();
+            if (frame.nv12) {
+                resumed = true;
+                break;
+            }
+        }
+        sleepMs(20);
+    }
+    try std.testing.expect(resumed);
+}
+
+test "background media cached rendition plays on a mismatched network" {
+    const downloader = (compat.envVarOwned(alloc, "GHOSTTY_MEDIA_TEST_YT_DLP") catch return error.SkipZigTest) orelse return error.SkipZigTest;
+    defer alloc.free(downloader);
+    const decoder = (try compat.envVarOwned(alloc, "GHOSTTY_MEDIA_TEST_FFMPEG")) orelse return error.SkipZigTest;
+    defer alloc.free(decoder);
+    const root = (try compat.envVarOwned(alloc, "GHOSTTY_MEDIA_TEST_CACHE")) orelse return error.SkipZigTest;
+    defer alloc.free(root);
+    const cached_playback = try std.fs.path.join(alloc, &.{ root, "cached-NetworkVid1" });
+    defer alloc.free(cached_playback);
+    const calls_path = try std.fs.path.join(alloc, &.{ root, "metadata-calls-NetworkVid1" });
+    defer alloc.free(calls_path);
+    const uncached_calls_path = try std.fs.path.join(alloc, &.{ root, "metadata-calls-NetworkVid2" });
+    defer alloc.free(uncached_calls_path);
+
+    var manager: Manager = .{};
+    defer manager.deinit();
+    try manager.setNetwork("Home");
+    const settings: Settings = .{
+        .source = .@"youtube-video",
+        .url = "https://youtu.be/NetworkVid1",
+        .network = "Home",
+        .yt_dlp = downloader,
+        .ffmpeg = decoder,
+        .max_height = 180,
+        .hardware_acceleration = .off,
+    };
+    const first = (try manager.acquire(settings)).?;
+    var deadline = nowMs() + 15000;
+    while (nowMs() < deadline) {
+        if (std.Io.Dir.cwd().access(compat.io(), cached_playback, .{})) |_| break else |_| {}
+        sleepMs(25);
+    }
+    try std.Io.Dir.cwd().access(compat.io(), cached_playback, .{});
+    manager.release(first);
+    deadline = nowMs() + 3000;
+    while (manager.teardowns.load(.acquire) != 0 and nowMs() < deadline) sleepMs(10);
+    try std.testing.expectEqual(@as(usize, 0), manager.teardowns.load(.acquire));
+
+    try manager.setNetwork("Cafe");
+    const second = (try manager.acquire(settings)).?;
+    defer manager.release(second);
+    deadline = nowMs() + 5000;
+    var cached_frames = false;
+    while (nowMs() < deadline) {
+        if (second.snapshot()) |frame| {
+            defer frame.release();
+            if (frame.nv12) {
+                cached_frames = true;
+                break;
+            }
+        }
+        sleepMs(20);
+    }
+    try std.testing.expect(cached_frames);
+    try std.testing.expect(!second.isBlocked());
+    var calls = try std.Io.Dir.cwd().openFile(compat.io(), calls_path, .{});
+    defer calls.close(compat.io());
+    try std.testing.expectEqual(@as(u64, 1), (try calls.stat(compat.io())).size);
+
+    const uncached = (try manager.acquire(.{
+        .source = .@"youtube-video",
+        .url = "https://youtu.be/NetworkVid2",
+        .network = "Home",
+        .yt_dlp = downloader,
+        .ffmpeg = decoder,
+        .max_height = 180,
+        .hardware_acceleration = .off,
+    })).?;
+    defer manager.release(uncached);
+    deadline = nowMs() + 3000;
+    while (nowMs() < deadline and !uncached.isBlocked()) sleepMs(10);
+    try std.testing.expect(uncached.isBlocked());
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(compat.io(), uncached_calls_path, .{}));
 }
 
 test "background media resize keeps the in-progress download" {

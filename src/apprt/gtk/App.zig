@@ -47,6 +47,7 @@ pub fn run(self: *App) !void {
 }
 
 pub fn terminate(self: *App) void {
+    @import("media_network.zig").stop();
     self.app.core().stopConfigWatcher();
 
     // We force deinitialize the app. We don't unref because other things

@@ -13,6 +13,7 @@ max_fps: u32 = 30,
 max_height: ?u32 = null,
 hardware_acceleration: Acceleration = .auto,
 cache_size_mb: u64 = 10240,
+network: ?[]const u8 = null,
 ffmpeg: []const u8 = "ffmpeg",
 ffprobe: []const u8 = "ffprobe",
 yt_dlp: []const u8 = "yt-dlp",
@@ -31,9 +32,21 @@ pub fn fromConfig(alloc: std.mem.Allocator, config: anytype) !Self {
         .max_height = config.@"background-media-max-height",
         .hardware_acceleration = config.@"background-media-hardware-acceleration",
         .cache_size_mb = config.@"background-media-cache-size-mb",
+        .network = if (config.@"background-media-network") |network|
+            if (network.len == 0) null else try alloc.dupe(u8, network)
+        else
+            null,
         .ffmpeg = try alloc.dupe(u8, config.@"background-media-ffmpeg-path"),
         .ffprobe = try alloc.dupe(u8, config.@"background-media-ffprobe-path"),
         .yt_dlp = try alloc.dupe(u8, config.@"background-media-yt-dlp-path"),
+    };
+}
+
+pub fn gatesNetwork(self: Self) bool {
+    const network = self.network orelse return false;
+    return network.len != 0 and switch (self.source) {
+        .@"youtube-video", .@"youtube-live", .holodex => true,
+        else => false,
     };
 }
 

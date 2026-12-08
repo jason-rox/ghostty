@@ -1197,6 +1197,10 @@ GHOSTTY_API ghostty_surface_size_s ghostty_surface_size(ghostty_surface_t);
 GHOSTTY_API void ghostty_surface_set_media_viewport(ghostty_surface_t, float, float, float, float, float, float);
 // The native credential store result. NULL means no stored key; errors never fall back.
 GHOSTTY_API void ghostty_app_set_holodex_key(ghostty_app_t, const char*, bool);
+// The current primary network name; NULL means unknown or disconnected.
+GHOSTTY_API void ghostty_app_set_media_network(ghostty_app_t, const char*);
+// Whether any active media player needs network identity before fetching.
+GHOSTTY_API bool ghostty_app_media_network_wanted(ghostty_app_t);
 GHOSTTY_API uint64_t ghostty_surface_foreground_pid(ghostty_surface_t);
 GHOSTTY_API ghostty_string_s ghostty_surface_tty_name(ghostty_surface_t);
 GHOSTTY_API void ghostty_surface_set_color_scheme(ghostty_surface_t,

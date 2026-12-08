@@ -427,6 +427,7 @@ pub const Application = extern struct {
         core_app.initConfigWatcher(rt_app, &config);
 
         @import("../holodex.zig").load(self);
+        @import("../media_network.zig").start(self);
 
         // Signals
         _ = gobject.Object.signals.notify.connect(

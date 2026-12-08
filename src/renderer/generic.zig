@@ -2269,7 +2269,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 }
             }
             if (!refresh.redraw) return false;
-            if (!had_frame) self.markDirty();
+            if (!had_frame or self.media_playback.frame == null) self.markDirty();
             self.updateBgImageBuffer();
             return true;
         }

@@ -29,6 +29,7 @@ extension Ghostty {
 
         #if os(macOS)
         lazy var holodexCredentials = HolodexCredentials(app: self)
+        lazy var mediaNetworkMonitor = MediaNetworkMonitor(app: self)
         #endif
 
         /// Preferred config file than the default ones
@@ -38,6 +39,9 @@ extension Ghostty {
         @Published var app: ghostty_app_t? {
             didSet {
                 guard let old = oldValue else { return }
+                #if os(macOS)
+                mediaNetworkMonitor.stop()
+                #endif
                 ghostty_app_free(old)
             }
         }
@@ -111,6 +115,7 @@ extension Ghostty {
                 object: nil)
             #if os(macOS)
             holodexCredentials.load()
+            mediaNetworkMonitor.start()
             #endif
             self.readiness = .ready
         }

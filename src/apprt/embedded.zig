@@ -1737,6 +1737,16 @@ pub const CAPI = struct {
         };
     }
 
+    export fn ghostty_app_set_media_network(v: *App, name: ?[*:0]const u8) void {
+        v.core_app.media.setNetwork(if (name) |n| std.mem.span(n) else null) catch {
+            v.core_app.media.setNetwork(null) catch {};
+        };
+    }
+
+    export fn ghostty_app_media_network_wanted(v: *App) bool {
+        return v.core_app.media.wantsNetwork();
+    }
+
     export fn ghostty_app_tick(v: *App) void {
         v.core_app.tick(v) catch |err| {
             log.err("error app tick err={}", .{err});
